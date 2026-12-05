@@ -3982,7 +3982,7 @@ void dequant_q4_to_q8(const block_q4_0* in, int8_t* codes, uint16_t* scales, int
     dequant_q4_to_q8_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(in, codes, (half*) scales, n, rows, nb, at);
 }
 
-void void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
+void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream) {
     if ((n & 31) != 0) throw std::invalid_argument("store_q4: n is not a multiple of 32");
     const int nb = n >> 5;
     const size_t all = (size_t) nb * rows;
@@ -4000,7 +4000,7 @@ void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const
     store_q4_at_kernel<<<grid(all, 256), 256, 0, cs(stream)>>>(x, quants, (half*) scales, n, rows, nb, at, ring);
 }
 
-dsa_attend(void* blas, const float* q, const uint16_t* cache, const int32_t* sel, int sel_stride, int top_rows,
+void dsa_attend(void* blas, const float* q, const uint16_t* cache, const int32_t* sel, int sel_stride, int top_rows,
                 int kpool, int64_t pos, int rows, int dense_rows, float* keys, float* score, int chunk, float* out,
                 int rank, int n_head, float scale, void* stream) {
     const cublasHandle_t h = (cublasHandle_t) blas;
@@ -4755,21 +4755,6 @@ __global__ void dequant_q4_kernel(const uint8_t* __restrict__ quants, const uint
     out[(size_t) blockIdx.y * width + i] = __float2half((float) ((p < 16 ? (byte & 0xF) : (byte >> 4)) - 8) * d);
 }
 
-// The rows of a q4_0 cache a batch product is about to read, dequantized into the fp16 workspace it reads
-// instead: out[r * width + i] = (nibble - 8) * __half2float(scales[row + r][i / 32]), the low nibble of byte
-// (i & 31) & 15 for i & 31 below 16 and the high one above.  blockIdx.y is the row of the block (blockIdx.x
-// the columns).  A block never wraps a ring: it ends where a ring starts over.
-__global__ void dequant_q4_kernel(const uint8_t* __restrict__ quants, const uint16_t* __restrict__ scales,
-                                  half* __restrict__ out, int width, long long row) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= width) return;
-    const size_t r = (size_t) (row + blockIdx.y);
-    const int blk = i >> 5, p = i & 31;
-    const uint8_t byte = quants[r * (width >> 1) + blk * 16 + (p & 15)];
-    const float d = __half2float(__ushort_as_half(scales[r * (width >> 5) + blk]));
-    out[(size_t) blockIdx.y * width + i] = __float2half((float) ((p < 16 ? (byte & 0xF) : (byte >> 4)) - 8) * d);
-}
-
 size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim) {
     return size_t(chunk) * n_head * grid(size_t(max_rows), SPLIT_KEYS) * (dim + 2);
 }
@@ -5415,22 +5400,23 @@ void probe_mma_speed(double* mma_ms, double* dp4a_ms) {
 void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows,
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
                   float scale, void* stream, int window, int ring, bool whole, Kvq8 kq8, Kvq8 vq8, uint16_t* kwork,
-                  uint16_t* vwork, size_t work_halves, const float* sinks, float* ml_out, const AttnBias* bias) {
+                  uint16_t* vwork, size_t work_halves, const float* sinks, float* ml_out, const AttnBias* bias,
+                  Kvq4 kq4, Kvq4 vq4) {
     const int per = n_head / kv_heads, width = kv_heads * dim;
     if (bias && (bias->n_rel < 1 || bias->n_rel > 64 || !bias->r || !bias->sink || !bias->table))
         throw std::invalid_argument("attend_batch: a bias has 1 to 64 values a head, a sink a head and a table");
     // The fp16-only dim==64 fast path reads the fp16 caches, which are null under q8 (a q8 cache is load-restricted
     // to qwen35moe's head_dim 128, so it never reaches here); guard explicitly so it is provably not taken for q8.
     if (dim == 64 && per == 4 && window == 0 && ring == 0 && !whole && !sinks && !ml_out && kq8.codes == nullptr &&
-        vq8.codes == nullptr && !bias &&
+        vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr && !bias &&
         tensor_cores()) {
         attn_flash64_kernel<<<dim3(grid(rows, FLASH_TOKENS), kv_heads), FLASH_TOKENS / 4 * WARP, 0, cs(stream)>>>(
             q, (const half*) kcache, (const half*) vcache, out, rows, n_head, kv_heads, (long long) pos,
             scale * 1.44269504f);
         return;
     }
-    if (dim == 128 && per == 8 && !whole && !ml_out && kq8.codes == nullptr && vq8.codes == nullptr && !bias &&
-        kernels_ptx() >= 80) {
+    if (dim == 128 && per == 8 && !whole && !ml_out && kq8.codes == nullptr && vq8.codes == nullptr &&
+        kq4.quants == nullptr && vq4.quants == nullptr && !bias && kernels_ptx() >= 80) {
         // the device's own setting: asked on whichever card the call is for
         const cudaError_t e =
             cudaFuncSetAttribute(attn_flash128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH128_SMEM);
@@ -5442,7 +5428,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
         return;
     }
     if (dim == 256 && (per == 8 || per == 16) && window == 0 && ring == 0 && !whole && !sinks && !ml_out &&
-        kq8.codes == nullptr && vq8.codes == nullptr && !bias && kernels_ptx() >= 80) {
+        kq8.codes == nullptr && vq8.codes == nullptr && kq4.quants == nullptr && vq4.quants == nullptr && !bias &&
+        kernels_ptx() >= 80) {
         const auto k = per == 8 ? attn_flash256_kernel<8> : attn_flash256_kernel<16>;
         const cudaError_t e = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, FLASH256_SMEM);
         if (e != cudaSuccess)
@@ -5591,8 +5578,14 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                 dequant_q8_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(
                     vq8.codes, vq8.scales, (half*) vwork, width, row, vq8.rs ? vq8.rs : size_t(width),
                     vq8.ss ? vq8.ss : (vq8.rs ? vq8.rs : size_t(width)) >> 5);
-            const half* krow = kq ? (const half*) kwork : (const half*) kcache + size_t(row) * width;
-            const half* vrow = vq ? (const half*) vwork : (const half*) vcache + size_t(row) * width;
+            if (k4)
+                dequant_q4_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(
+                    kq4.quants, kq4.scales, (half*) kwork, width, row);
+            if (v4)
+                dequant_q4_kernel<<<dim3(grid(width, 256), m), 256, 0, cs(stream)>>>(
+                    vq4.quants, vq4.scales, (half*) vwork, width, row);
+            const half* krow = (kq || k4) ? (const half*) kwork : (const half*) kcache + size_t(row) * width;
+            const half* vrow = (vq || v4) ? (const half*) vwork : (const half*) vcache + size_t(row) * width;
             // A product a group: its heads' queries of every token of the chunk against the group's keys.  cuBLAS
             // reads the cache's rows as the transpose, and the groups' keys lie `dim` apart in a row.
             blas_ck(cublasGemmStridedBatchedEx(h, CUBLAS_OP_T, CUBLAS_OP_N, m, (int) cols, dim, &scale,
