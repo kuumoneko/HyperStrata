@@ -73,7 +73,14 @@ struct Cache {
     std::vector<int8_t> codes;
     std::vector<uint16_t> scales;
     std::vector<uint16_t> halves;   // the same values in fp16 (fp16())
+    std::vector<uint8_t> quants;    // q4_0: 16 bytes a block, values i and i + 16 in byte i's nibbles
+    std::vector<uint16_t> qscales;
     float at(size_t row, int i) const {
+        if (!quants.empty()) {
+            const uint8_t b = quants[row * (kWidth / 2) + (i / 32) * 16 + (i % 16)];
+            const int nib = (i % 32) < 16 ? (b & 0xF) : (b >> 4);
+            return (float) (nib - 8) * __half2float(__ushort_as_half(qscales[row * (kWidth / 32) + i / 32]));
+        }
         if (!halves.empty()) return __half2float(__ushort_as_half(halves[row * kWidth + i]));
         return (float) codes[row * kWidth + i] * __half2float(__ushort_as_half(scales[row * (kWidth / 32) + i / 32]));
     }
@@ -90,6 +97,15 @@ Cache make(std::mt19937& rng, size_t rows = kMaxRows) {
     c.scales.resize(rows * (kWidth / 32));
     for (auto& x : c.codes) x = (int8_t) std::clamp(std::lround(40.f * draw(rng)), -127L, 127L);
     for (auto& x : c.scales) x = __half_as_ushort(__float2half((float) (0.5 + uniform(rng)) / 40.f));
+    return c;
+}
+
+Cache make_q4(std::mt19937& rng, size_t rows) {
+    Cache c;
+    c.quants.resize(rows * (kWidth / 2));
+    c.qscales.resize(rows * (kWidth / 32));
+    for (auto& x : c.quants) x = (uint8_t) (rng() & 0xFFu);
+    for (auto& x : c.qscales) x = __half_as_ushort(__float2half((float) (0.5 + uniform(rng)) / 40.f));
     return c;
 }
 
@@ -200,7 +216,11 @@ int decode_main() {
     std::vector<float> q(size_t(kMaxN) * kHeads * kDim);
     for (float& x : q) x = 2.f * nd(rng);
     const Cache K = make(rng, kRows), V = make(rng, kRows);
+    const Cache K4 = make_q4(rng, kRows), V4 = make_q4(rng, kRows);
     int8_t *kc = upload(K.codes), *vc = upload(V.codes);
+    uint8_t *kq4 = upload(K4.quants), *vq4 = upload(V4.quants);
+    uint16_t *kq4s = upload(K4.qscales), *vq4s = upload(V4.qscales);
+    const Kvq4 KQ4{kq4, kq4s}, VQ4{vq4, vq4s};
     uint16_t *ks = upload(K.scales), *vs = upload(V.scales);
     const Kvq8 kq{kc, ks}, vq{vc, vs};
     // the same values as an fp16 cache
@@ -210,7 +230,9 @@ int decode_main() {
         vf[i] = __half_as_ushort(__float2half(V.at(i / kWidth, int(i % kWidth))));
     }
     uint16_t *kh = upload(kf), *vh = upload(vf);
-    bool f16 = false;
+    bool f16 = false, q4 = false;
+    const Cache* KC = &K;
+    const Cache* VC = &V;
     float* dq = upload(q);
     float *score, *out;
     long long* at;
@@ -295,7 +317,7 @@ int decode_main() {
         for (int t : {0, c.n - 1})
             for (int h = 0; h < kHeads; h += c.pos > 50000 ? 5 : 1) {
                 const std::vector<double> o =
-                    exact(K, V, q.data() + (size_t(t) * kHeads + h) * kDim, h / (kHeads / kKvHeads), c.pos + t + 1, scale);
+                    exact(*KC, *VC, q.data() + (size_t(t) * kHeads + h) * kDim, h / (kHeads / kKvHeads), c.pos + t + 1, scale);
                 for (int i = 0; i < kDim; ++i) {
                     const size_t a = (size_t(t) * kHeads + h) * kDim + i;
                     most_fd = std::max(most_fd, (float) std::fabs(fd[a] - o[i]));

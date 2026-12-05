@@ -175,6 +175,12 @@ static_assert(sizeof(block_q4_0) == 18, "block_q4_0 must be 18 bytes");
 /// blocks: (n / 32) block_q4_0 per row. n must be a multiple of 32.
 void store_q4(const float* x, block_q4_0* out, int n, int64_t pos, int rows, void* stream);
 void store_q4_at(const float* x, block_q4_0* out, int n, const long long* at, int rows, int ring, void* stream);
+/// Stores the tokens' rows as ggml Q4_0 (one fp16 scale a 32-value block; two 4-bit codes a byte) from row `pos`.
+/// quants: n/2 bytes a row; scales: n/32 fp16 a row.  n must be a multiple of 32 (QK4_0).
+void store_q4(const float* x, uint8_t* quants, uint16_t* scales, int n, int64_t pos, int rows, void* stream);
+/// The same from the row the card holds at `at` when the launch runs; with `ring`, a row is its number % ring.
+void store_q4_at(const float* x, uint8_t* quants, uint16_t* scales, int n, const long long* at, int rows, int ring,
+                 void* stream);
 
 /// Dequantizes Q4_0 blocks to Q8_0 codes and scales (exact integer mapping: codes = nibble - 8, scale = scale).
 /// With `at`, the destination rows start at the position held on the card when the launch runs (graph replay).
@@ -455,6 +461,15 @@ struct Kvq8 {
     size_t ss = 0;
 };
 
+/// An attention cache stored as ggml Q4_0: a row is `n / 2` packed nibble bytes and `n / 32` fp16 scales with
+/// `n = kv_heads * dim`, row-major (`quants[row * (n / 2) + blk * 16 + (j & 15)]`, `scales[row * (n / 32) + blk]`).
+/// Values j and j + 16 share byte j as the low and high nibbles, and a block dequantizes as
+/// `(nibble - 8) * __half2float(scales[..])`.  A q4 read is active wherever `quants` is not null.
+struct Kvq4 {
+    const uint8_t* quants = nullptr;
+    const uint16_t* scales = nullptr;
+};
+
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`
 /// only the last `window` of them.  q: n_head * dim a token.  kcache and vcache: fp16, kv_heads * dim a row; the
 /// heads read a row's keys and values in turn, n_head / kv_heads heads each.  With `ring`, the sequence's row p
@@ -475,13 +490,15 @@ struct Kvq8 {
 /// With `kq8` or `vq8` (codes not null) that cache is read as Q8_0 rather than fp16: its codes/scale pointers
 /// follow the same row and head index the fp16 cache would, and a block of 32 values dequantizes as
 /// `(float)codes[..] * __half2float(scales[..])`.  The fp16 path is unchanged where they are left null.
+/// With `kq4` or `vq4` (quants not null) that cache is read as Q4_0 instead: a 32-value block's nibble
+/// dequantizes as `(nibble - 8) * __half2float(scales[..])`.  A cache is q8 or q4, never both.
 /// With `sinks` (n_head floats on the card, flint's), each head's softmax has one more logit, its sink, which
 /// weighs no value: it only takes weight from the rows.
 void attend(const float* q, const uint16_t* kcache, const uint16_t* vcache, int64_t pos, int rows, float* score,
             int chunk, float* out, int dim, int n_head, int kv_heads, float scale, void* stream, int window = 0,
             int ring = 0, bool whole = false, const long long* at = nullptr, int room = 0, size_t score_floats = 0,
             Kvq8 kq8 = {}, Kvq8 vq8 = {}, const float* sinks = nullptr, size_t part_floats = 0,
-            float* ml_out = nullptr);
+            float* ml_out = nullptr, Kvq4 kq4 = {}, Kvq4 vq4 = {});
 /// Merges a piece's normalized attention output (piece_out) and per-(token, head) (max, sum) pairs (piece_ml)
 /// into the running accumulator (acc_out, acc_ml) via exact online softmax.
 void merge_attn_piece(float* acc_out, float* acc_ml, const float* piece_out, const float* piece_ml, int rows,
@@ -501,11 +518,12 @@ size_t attend_split_floats(int chunk, int n_head, int max_rows, int dim);
 /// registers, on NVIDIA cards from Turing on; it uses neither blas, score nor work.  So do heads of 128 values in
 /// groups of 8, with a window, a ring and sinks too, from Ampere on; a token's keys go in blocks of 64 counted from
 /// the cache's first row, so its result is the same whatever tokens the call has beside it.
-/// With `kq8` or `vq8` (codes not null) that cache is read as Q8_0 like attend(): before each block of `m` keys
+/// `kq8` or `vq8` (codes not null) that cache is read as Q8_0 like attend(): before each block of `m` keys
 /// the product reads, its rows are dequantized into the fp16 workspace `kwork` / `vwork`, and the products then
 /// read that exactly as they read an fp16 cache, so the results match attend()'s q8 read.  Each workspace holds
 /// work_halves halves, `work_halves / (kv_heads * dim)` rows at most: a block of keys larger than that is split,
 /// taking more products.  The fp16 path (both null) is unchanged and reads the caches where they lie.
+/// `kq4` / `vq4` are read as Q4_0 the same way: each block's rows are dequantized into the same workspace.
 /// `sinks` as attend()'s: the sink joins each token's sum after the last block of rows.
 /// `bias` (null: none): a score gets its key's bias by distance and loses its token's sink first (AttnBias), in the
 /// cuBLAS products' path only, which a model with a bias takes whatever its heads.
@@ -523,7 +541,8 @@ void attend_batch(void* blas, const float* q, const uint16_t* kcache, const uint
                   float* score, size_t score_floats, float* work, float* out, int dim, int n_head, int kv_heads,
                   float scale, void* stream, int window = 0, int ring = 0, bool whole = false, Kvq8 kq8 = {},
                   Kvq8 vq8 = {}, uint16_t* kwork = nullptr, uint16_t* vwork = nullptr, size_t work_halves = 0,
-                  const float* sinks = nullptr, float* ml_out = nullptr, const AttnBias* bias = nullptr);
+                  const float* sinks = nullptr, float* ml_out = nullptr, const AttnBias* bias = nullptr,
+                  Kvq4 kq4 = {}, Kvq4 vq4 = {});
 /// attend() over int8 caches (store_int8): the same attention, the same order of products and sums.  `q8` is scratch
 /// in the same form for this call's queries (rows * n_head * dim / kQ8_0Values blocks of codes, and as many
 /// deltas).  A score is a dp4a of a lane's own run of codes - the query's against the key's, both 4-aligned - and
