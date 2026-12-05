@@ -1109,26 +1109,24 @@ void Qwen35::attn_run(Block& B, int il, int64_t pos, int n, bool whole) {
 void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const float* q, float* out) {
     const int ring = kv_ring();
     const bool q8 = codes_read();
-    const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
     const bool fd = fdec_ && pos >= fdec_from_;   // HEAD's rule for the decode kernels: from fdec_from_ positions
     if (pos + n <= ring) {
         const Kvq8 kq8{B.k_codes, B.k_scales}, vq8{B.v_codes, B.v_scales};
-        const Kvq4 kq4{B.k_quants, B.k_qscales}, vq4{B.v_quants, B.v_qscales};
         if (whole) {
-            attend(q, q8 || q4 ? nullptr : B.keys, q8 || q4 ? nullptr : B.vals, pos, n, score_, chunk_, out, head_dim_, n_head_, n_kv_,
-                   scale, st_, 0, 0, true, nullptr, 0, 0, q8 ? kq8 : Kvq8{}, q8 ? vq8 : Kvq8{}, nullptr, 0, nullptr, q4 ? kq4 : Kvq4{}, q4 ? vq4 : Kvq4{});
+            attend(q, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, out, head_dim_, n_head_, n_kv_,
+                   scale, st_, 0, 0, true, nullptr, 0, 0, q8 ? kq8 : Kvq8{}, q8 ? vq8 : Kvq8{});
         } else if (n >= kStageRows) {
-            const uint16_t* kc = q8 || q4 ? nullptr : B.keys;
-            const uint16_t* vc = q8 || q4 ? nullptr : B.vals;
+            const uint16_t* kc = q8 ? nullptr : B.keys;
+            const uint16_t* vc = q8 ? nullptr : B.vals;
             uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
             uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
             if (!(fattn_ && (q8 ? fattn_q8(q, kq8, vq8, pos, n, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
                              : fattn_f16(q, B.keys, B.vals, pos, n, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats,
                                          st_))))
                 attend_batch(blas_, q, kc, vc, pos, n, score_, score_floats, awork_, out, head_dim_, n_head_, n_kv_, scale,
-                             st_, 0, 0, false, q8 ? kq8 : Kvq8{}, q8 ? vq8 : Kvq8{}, kw, vw, q8 ? work_halves_ : 0, nullptr, nullptr, nullptr, q4 ? kq4 : Kvq4{}, q4 ? vq4 : Kvq4{});
+                             st_, 0, 0, false, q8 ? kq8 : Kvq8{}, q8 ? vq8 : Kvq8{}, kw, vw, q8 ? work_halves_ : 0);
         } else if (!(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_,
                                          score_floats, st_)
                             : fdec_f16(q, B.keys, B.vals, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_,
@@ -1149,8 +1147,8 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
     float* piece_ml = part_ml_ + 2 * (size_t) n * n_head_;  // the piece's
 
     // one piece of rows, [r0, r0 + m): the tokens that see all of it, and those inside it, which see up to their own
-    const auto eval_piece = [&](const uint16_t* kc, const uint16_t* vc, Kvq8 kp, Kvq8 vp,
-                                Kvq4 kq4, Kvq4 vq4, int64_t r0, int m, bool first_piece) {
+    const auto eval_piece = [&](const uint16_t* kc, const uint16_t* vc, Kvq8 kp, Kvq8 vp, int64_t r0, int m,
+                                bool first_piece) {
         const int t0 = whole ? 0 : (int) std::clamp<int64_t>(r0 - pos, 0, n);
         const int t1 = whole ? 0 : (int) std::clamp<int64_t>(r0 + m - pos, 0, n);
         const int n_causal = t1 - t0;
@@ -1223,8 +1221,8 @@ void Qwen35::attn_stream(Block& B, int il, int64_t pos, int n, bool whole, const
 }
 
 // attend() of one piece of a streamed layer: the piece's rows are its caches from 0, pos is the position in them.
-void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8,
-                        Kvq4 kq4, Kvq4 vq4, int64_t pos, int n, bool whole, float* out, float* ml_out, bool fd) {
+void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, Kvq8 kq8, Kvq8 vq8, int64_t pos, int n,
+                        bool whole, float* out, float* ml_out, bool fd) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
     const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
@@ -1232,17 +1230,15 @@ void Qwen35::attn_piece(const float* q, const uint16_t* kc, const uint16_t* vc, 
         uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
         uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
         attend_batch(blas_, q, kc, vc, pos, n, score_, score_floats, awork_, out, head_dim_, n_head_, n_kv_, scale, st_, 0,
-                     0, whole, kq8, vq8, kw, vw, q8 ? work_halves_ : 0, nullptr, ml_out, kq4, vq4);
+                     0, whole, kq8, vq8, kw, vw, q8 ? work_halves_ : 0, nullptr, ml_out);
         return;
     }
     if (!(fd && (q8 ? fdec_q8(q, kq8, vq8, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats,
                               st_, whole, ml_out)
-                     : q4 ? fdec_q4(q, kq4, vq4, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats,
-                                    st_, whole, ml_out)
-                     : fdec_f16(q, kc, vc, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats,
+                    : fdec_f16(q, kc, vc, pos, n, nullptr, 0, out, head_dim_, n_head_, n_kv_, scale, score_, score_floats,
                                st_, whole, ml_out))))
         attend(q, kc, vc, pos, n, score_, chunk_, out, head_dim_, n_head_, n_kv_, scale, st_, 0, 0, whole, nullptr, 0,
-               score_floats, kq8, vq8, nullptr, score_floats, ml_out, kq4, vq4);
+               score_floats, kq8, vq8, nullptr, score_floats, ml_out);
 }
 
 // The cold rows [row0, row0 + m) of a streamed layer copied from its host copy into staging buffer buf, on the copy
@@ -1505,7 +1501,6 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
     attn_store(B, pos, n);
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
-    const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
     if (n >= kStageRows) {
         // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under q8);
@@ -1521,22 +1516,17 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
                                         score_floats, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats, awork_, att_, head_dim_, n_head_, n_kv_, scale,
                          st_, 0, 0, false, q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{},
-                         q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, kw, vw, q8 ? work_halves_ : 0,
-                         nullptr, nullptr, nullptr, q4 ? Kvq4{B.k_quants, B.k_qscales} : Kvq4{}, q4 ? Kvq4{B.v_quants, B.v_qscales} : Kvq4{});
+                         q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, kw, vw, q8 ? work_halves_ : 0);
     } else if (!(fdec_ && pos >= fdec_from_ &&
                  (q8 ? fdec_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, at,
                                         at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
                                         (size_t) chunk_ * n_head_ * opt_.max_context, st_)
-                              : q4 ? fdec_q4(q_, Kvq4{B.k_quants, B.k_qscales}, Kvq4{B.v_quants, B.v_qscales}, pos, n, at,
-                                     at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
-                                     (size_t) chunk_ * n_head_ * opt_.max_context, st_)
                               : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
                                          n_kv_, scale, score_, (size_t) chunk_ * n_head_ * opt_.max_context, st_))))
-        attend(q_, q8 || q4 ? nullptr : B.keys, q8 || q4 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
+        attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
                n_kv_, scale, st_, 0, 0, false, at, at ? room(n) : 0, /*score_floats*/ 0,
                q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, nullptr,
-               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/,
-               q4 ? Kvq4{B.k_quants, B.k_qscales} : Kvq4{}, q4 ? Kvq4{B.v_quants, B.v_qscales} : Kvq4{});
+               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/);
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -1637,7 +1627,7 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
                   fdec_q8(q_ + i * hq, kq, vq, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_, scale,
                           score_, sf, st_)))
                 attend(q_ + i * hq, nullptr, nullptr, r.pos, m, score_, chunk_, att_ + i * hq, head_dim_, n_head_,
-                       n_kv_, scale, st_, 0, 0, false, ai, sized, 0, kq, vq, nullptr, 0, nullptr, q4 ? Kvq4{B.k_quants, B.k_qscales} : Kvq4{}, q4 ? Kvq4{B.v_quants, B.v_qscales} : Kvq4{});
+                       n_kv_, scale, st_, 0, 0, false, ai, sized, 0, kq, vq);
         }
         mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
         lin(B.wo, att_, ao_, n);

@@ -90,12 +90,6 @@ private:
         // q8 codes above, dequantized from them.  Without --kv-resident they are the whole cache.
         block_q4_0* k_q4 = nullptr;
         block_q4_0* v_q4 = nullptr;
-        // q4_0 cache (direct-read, opt-in): quants are n_kv*head_dim/2 packed nibble bytes a row; qscales are one fp16 per
-        // 32-value block (n_kv*(head_dim/32) a row).  Used instead of keys/vals when Options::kv_format == kQ4_0.
-        uint8_t*  k_quants = nullptr;
-        uint16_t* k_qscales = nullptr;
-        uint8_t*  v_quants = nullptr;
-        uint16_t* v_qscales = nullptr;
         // --kv-resident N (N < max_context): the caches above hold only the last N rows (row p at p % N), and the
         // host copy of the whole context is pinned RAM here, in the cache's own format.  Attention streams the cold
         // rows from it through the staging buffers (attn_stream()).

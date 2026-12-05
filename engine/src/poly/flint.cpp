@@ -418,7 +418,7 @@ void Flint::attn(Block& B, int64_t pos, int n) {
         attend_batch(blas_, q_, quant ? nullptr : B.keys, quant ? nullptr : B.vals, pos, n, score_, score_n_, awork_,
                      att_, head_dim_, n_head_, n_kv_, scale, st_, window, ring, false, kq, vq,
                      quant ? (uint16_t*) q8w_ : nullptr, quant ? (uint16_t*) q8w_ + work_halves_ : nullptr,
-                     quant ? work_halves_ : 0, fp(B.sinks), k4, v4);
+                     quant ? work_halves_ : 0, fp(B.sinks), nullptr, nullptr, k4, v4);
     else
         attend(q_, quant ? nullptr : B.keys, quant ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
                n_kv_, scale, st_, window, ring, false, at,
