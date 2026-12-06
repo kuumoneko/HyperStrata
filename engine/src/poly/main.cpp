@@ -76,7 +76,7 @@ constexpr double kProfileSaveMs = 10000.0;
 // The most tokens of a window whose guesses are the block's: the token the model has and three guesses, each
 // from the one before.  A repeat of the conversation may fill a longer window (Options::window), and so may a
 // model whose guesses come together (Engine::guesses_at_once()).
-constexpr int kBlockWindow = 8;
+constexpr int kBlockWindow = 4;
 
 // A window longer than that is for a copy: a repeat of the conversation whose match is this many tokens or more.
 // A repeat of a few tokens is in any text, and what followed it there is seldom what follows here for long.
