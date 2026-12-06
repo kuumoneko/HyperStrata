@@ -144,7 +144,7 @@ void Qwen35::load_layer(int il) {
     // the attention's launches read the position on the card when they are recorded; a streamed layer's are not
     // recorded (its copies from host RAM are issued from the host, in prefetch_layer() and attn_stream()).
     // BasinKV single-token decode is CUDA-graph-capturable (gated by can_record()).
-    L.fixed = B.gdn || basinkv_on() || kv_ring() == 0;
+    L.fixed = true;
     if (B.gdn) {
         B.wqkv = mat("attn_qkv.weight", n_embd_, conv_dim_);
         B.wz = mat("attn_gate.weight", n_embd_, d_inner_);

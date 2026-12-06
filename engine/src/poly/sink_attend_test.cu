@@ -59,7 +59,7 @@ int check_q4(const Buffers& b, const Q4& c, long long pos, int rows, const char*
         const int cc = std::min(kChunk, rows - first);
         const size_t o = size_t(first) * kHeads * kDim;
         attend(b.q + o, nullptr, nullptr, pos + first, cc, b.score, kChunk, b.out, kDim, kHeads, kKvHeads, scale, nullptr,
-               0, 0, false, nullptr, 0, 0, {}, {}, b.sinks, 0, Kvq4{c.kq, c.ks}, Kvq4{c.vq, c.vs});
+               0, 0, false, nullptr, 0, 0, {}, {}, b.sinks, 0, nullptr, Kvq4{c.kq, c.ks}, Kvq4{c.vq, c.vs});
         cudaMemcpy(ref.data() + o, b.out, size_t(cc) * kHeads * kDim * sizeof(float), cudaMemcpyDeviceToHost);
     }
     float split = 0.f, big = 0.f;
@@ -68,7 +68,7 @@ int check_q4(const Buffers& b, const Q4& c, long long pos, int rows, const char*
         const int cc = std::min(kChunk, rows - first);
         const size_t o = size_t(first) * kHeads * kDim;
         attend(b.q + o, nullptr, nullptr, pos + first, cc, b.score, kChunk, b.out, kDim, kHeads, kKvHeads, scale, nullptr,
-               0, 0, false, nullptr, 0, b.score_n, {}, {}, b.sinks, 0, Kvq4{c.kq, c.ks}, Kvq4{c.vq, c.vs});
+               0, 0, false, nullptr, 0, b.score_n, {}, {}, b.sinks, 0, nullptr, Kvq4{c.kq, c.ks}, Kvq4{c.vq, c.vs});
         const std::vector<float> got = download(b.out, size_t(cc) * kHeads * kDim);
         for (size_t i = 0; i < got.size(); ++i) {
             if (std::isnan(got[i]) && nan_at < 0) nan_at = (long long) (o + i);
@@ -174,7 +174,7 @@ int bench_decode(int rows, int reps) {
         cudaEventRecord(e0);
         for (int rep = 0; rep < reps; ++rep)
             attend(qd, nullptr, nullptr, rows - 1, 1, score, kChunk, out, kDim, kHeads, kKvHeads, scale, nullptr, 0, 0,
-                   false, nullptr, 0, sf, {}, {}, sinksd, 0, k4, v4);
+                   false, nullptr, 0, sf, {}, {}, sinksd, 0, nullptr, k4, v4);
         cudaEventRecord(e1);
         cudaEventSynchronize(e1);
         float ms = 0.f;

@@ -468,6 +468,7 @@ struct Kvq8 {
 struct Kvq4 {
     const uint8_t* quants = nullptr;
     const uint16_t* scales = nullptr;
+    size_t rs = 0;
 };
 
 /// Causal attention for the tokens from position `pos`: token t attends the rows 0 to pos + t, or with `window`

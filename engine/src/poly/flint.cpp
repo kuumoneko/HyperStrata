@@ -423,7 +423,7 @@ void Flint::attn(Block& B, int64_t pos, int n) {
         attend(q_, quant ? nullptr : B.keys, quant ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
                n_kv_, scale, st_, window, ring, false, at,
                !at ? 0 : B.swa ? std::min(window_ + n - 1, opt_.max_context) : room(n), score_n_, kq, vq, fp(B.sinks),
-               0, k4, v4);
+               0, nullptr, k4, v4);
     lin(B.wo, att_, ao_, n);
 }
 
@@ -471,7 +471,7 @@ void Flint::attn_rows(Block& B, int n) {
         const int sized = B.swa ? std::min(window_, opt_.max_context) : room(1);
         pos_ = keep;
         attend(q_ + i * hq, kch, vch, r.pos, 1, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
-               window, ring, false, ai, sized, score_n_, kq, vq, fp(B.sinks), 0, k4, v4);
+               window, ring, false, ai, sized, score_n_, kq, vq, fp(B.sinks), 0, nullptr, k4, v4);
     }
     lin(B.wo, att_, ao_, n);
 }
