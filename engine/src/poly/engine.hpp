@@ -128,6 +128,7 @@ struct Options {
 #else
     KvFmt kv_format = KvFmt::kFp16;   ///< the K and V caches' format; fp16 by default (byte-identical path)
 #endif
+    bool kv_q4_direct = false;        ///< read q4_0 as Q4_0 (separate quants+scales) instead of Q8 codes; --kv-q4-direct
     int window = 0;               ///< the most tokens window() takes: the known one and guesses after it; 1: none;
                                   ///< 0: 8, or 4 where every guess keeps a copy of the recurrent state
     bool draft = true;            ///< run the block that guesses ahead, when there is one and window is above 1

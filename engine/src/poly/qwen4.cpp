@@ -2287,15 +2287,6 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
             q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                           attn_scale_, 0, st_);
-        } else if (q4) {
-            block_q4_0* kb = (block_q4_0*) seq_buf(r.seq, B.k_q4);
-            block_q4_0* vb = (block_q4_0*) seq_buf(r.seq, B.v_q4);
-            if (!(fdec_ && r.pos >= fdec_from_ &&
-                  fdec_q4(q_ + (size_t) i * hq, Kvq4{(uint8_t*) kb, (uint16_t*) kb, 0},
-                          Kvq4{(uint8_t*) vb, (uint16_t*) vb, 0}, r.pos, m, ai, sized,
-                          att_ + (size_t) i * hq, head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))
-                attend(q_ + (size_t) i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_, n_head_,
-                       n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
         } else if (!(fdec_ && r.pos >= fdec_from_ &&
                       (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized, att_ + (size_t) i * hq,
                                        head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)

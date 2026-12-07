@@ -125,9 +125,13 @@ private:
         const int r = kv_ring();
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
     }
-    /// The attention reads Q8_0 codes: a q8_0 cache, or a q4_0 one whose rows are dequantized to them.
-    bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
+    /// The attention reads Q8_0 codes: a q8_0 cache, or a q4_0 one whose rows are dequantized to them.  A q4_0 cache
+    /// read directly as Q4_0 (q4_direct()) has no codes.
+    bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || (opt_.kv_format == KvFmt::kQ4_0 && !q4_direct()); }
+    /// --kv q4_0 stored as separate quants+scales and read as Q4_0: STRATA_KV_Q4_DIRECT=1, no ring, no BasinKV.
+    bool q4_direct() const { return kv_q4_direct_; }
     bool basinkv_on() const { return opt_.basinkv; }
+    void set_q4_direct();
 
     void gdn(Block& B, int n);
     void gdn_block_pass(Block& B, int n);
@@ -163,6 +167,7 @@ private:
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0;
     size_t kv_rs_ = 0;   ///< q8_0 on CUDA: the codes of every attention layer's key and value a row (Kvq8::rs)
+    bool kv_q4_direct_ = false;   ///< STRATA_KV_Q4_DIRECT: read q4_0 as Q4_0 instead of dequantizing to Q8 codes
     GdnMmaControl gdn_mma_;           ///< captured request and per-engine capability (STRATA_GDN_MMA=1)
     int chunk_ = 1;   ///< tokens the attention takes at a time
 

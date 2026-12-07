@@ -1063,9 +1063,19 @@ void* Engine::hmalloc(size_t bytes, const char* what, [[maybe_unused]] bool live
         else
             e = cudaMallocHost(&p, std::max<size_t>(bytes, 256));
 #elif !defined(STRATA_GPU_METAL)
-        if (live)
+        if (live) {
+#if defined(_WIN32)
+            // WDDM: cudaHostAllocMapped forces all pinned host buffers into Shared GPU Memory.
+            // hmalloc callers (h_stage_, swap_[n].h_data, h_k_q4/h_v_q4) never call cudaHostGetDevicePointer.
+            e = cudaHostAlloc(&p, std::max<size_t>(bytes, 256), cudaHostAllocPortable);
+            if (e != cudaSuccess) {
+                cudaGetLastError();
+                e = cudaMallocHost(&p, std::max<size_t>(bytes, 256));
+            }
+#else
             e = cudaHostAlloc(&p, std::max<size_t>(bytes, 256), cudaHostAllocPortable | cudaHostAllocMapped);
-        else
+#endif
+        } else
             e = cudaMallocHost(&p, std::max<size_t>(bytes, 256));
 #else
         e = cudaMallocHost(&p, std::max<size_t>(bytes, 256));
@@ -2806,6 +2816,19 @@ void Engine::fill_expert_cache() {
                    opt_.metal_balanced ? 256 :
 #endif
                    default_reserve_mib(total_b, ram_tight_);
+#ifdef _WIN32
+    // WDDM moves what the card is short of into system RAM, which shows up as Shared GPU Memory.  Keep the same
+    // floor free when the cache is filled as mind_card_vram() keeps at run time, instead of only checking it later.
+    // An explicit larger --vram-reserve-mib still wins; STRATA_WDDM_FLOOR=0 turns the floor off.
+    const char* wddm_floor_env = std::getenv("STRATA_WDDM_FLOOR");
+    if (!wddm_floor_env || std::atoi(wddm_floor_env) != 0) {
+        const int floor_mib = (int) (kDefaultWddmVramFloorBytes >> 20);
+        if (reserve_mib_ < floor_mib) {
+            std::fprintf(stderr, "strata-poly: WDDM reserve floor: %d MiB (asked %d)\n", floor_mib, reserve_mib_);
+            reserve_mib_ = floor_mib;
+        }
+    }
+#endif
     size_t reserve = size_t(reserve_mib_) << 20;
     // The first time the pool claims what the card has but the margin (the reserve), for the whole run, and no more
     // than the model can use (below, where the experts' bytes are known): from then on the cache and the rows share it.
@@ -3012,6 +3035,56 @@ void Engine::fill_expert_cache() {
         const Layer& L = layers_[(size_t) il];
         expert_runs(L, n_expert_, [&](int e) { return L.slot[(size_t) e] != nullptr; }, drop_pages);
     };
+#endif
+#if defined(_WIN32)
+    // Pre-fault expert pages so the CUDA driver's h2d() reads don't trigger page faults on the disk.
+    // Collect page-aligned spans for every expert's gate, up, and down weights, sort and merge them
+    // so NVMe reads coalesce into large sequential requests, then schedule the faults once.
+    if (!taken.empty()) {
+        constexpr uintptr_t kPage = 4096;
+        constexpr uintptr_t kMask = kPage - 1;
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> spans;
+        spans.reserve(taken.size() * 3);
+        for (const auto& c : taken) {
+            Layer& L = layers_[(size_t) c.il];
+            const size_t e = (size_t) c.e;
+            const uint8_t* g = L.exp_gate + e * L.gu_stride;
+            const uint8_t* u = L.exp_up + e * L.u_stride;
+            const uint8_t* d = L.exp_down + e * L.d_bytes;
+            uintptr_t g_start = (uintptr_t)g & ~kMask;
+            uintptr_t g_end = ((uintptr_t)g + L.gu_bytes + kMask) & ~kMask;
+            uintptr_t u_start = (uintptr_t)u & ~kMask;
+            uintptr_t u_end = ((uintptr_t)u + L.u_bytes + kMask) & ~kMask;
+            uintptr_t d_start = (uintptr_t)d & ~kMask;
+            uintptr_t d_end = ((uintptr_t)d + L.d_bytes + kMask) & ~kMask;
+            spans.push_back({(void*)g_start, (ULONG)(g_end - g_start)});
+            spans.push_back({(void*)u_start, (ULONG)(u_end - u_start)});
+            spans.push_back({(void*)d_start, (ULONG)(d_end - d_start)});
+        }
+        // Sort by address, then merge overlapping or contiguous ranges
+        std::sort(spans.begin(), spans.end(),
+                  [](const WIN32_MEMORY_RANGE_ENTRY& a, const WIN32_MEMORY_RANGE_ENTRY& b) {
+                      return (uintptr_t)a.VirtualAddress < (uintptr_t)b.VirtualAddress;
+                  });
+        std::vector<WIN32_MEMORY_RANGE_ENTRY> merged;
+        merged.reserve(spans.size());
+        for (const auto& s : spans) {
+            uintptr_t base = (uintptr_t)s.VirtualAddress;
+            uintptr_t end = base + s.NumberOfBytes;
+            if (!merged.empty() && base <= (uintptr_t)merged.back().VirtualAddress + merged.back().NumberOfBytes) {
+                // Overlapping or contiguous: extend the last entry
+                uintptr_t last_end = (uintptr_t)merged.back().VirtualAddress + merged.back().NumberOfBytes;
+                if (end > last_end) {
+                    merged.back().NumberOfBytes = (ULONG)(end - (uintptr_t)merged.back().VirtualAddress);
+                }
+            } else {
+                merged.push_back(s);
+            }
+        }
+        if (!merged.empty()) {
+            PrefetchVirtualMemory(GetCurrentProcess(), static_cast<ULONG_PTR>(merged.size()), merged.data(), 0);
+        }
+    }
 #endif
     for (const Cand& c : taken) {
         Layer& L = layers_[(size_t) c.il];
@@ -4958,6 +5031,12 @@ void Engine::alloc() {
         const int read_mib = opt_.stage_read_mib >= 0 ? opt_.stage_read_mib : opt_.stage_mib > 0 || !lend ? 0 : 2048;
         stage_bytes_ = std::max(std::min((size_t) stage_mib << 20, (size_t) n_expert_ * one_expert), one_expert);
         chunk_bytes_ = std::max(kChunkBytes, one_expert);
+        // STRATA_STAGE_CHUNK_MIB: a budget-aware floor for the two pinned staging buffers.  It never goes below one
+        // expert (a single copy has to fit); a smaller chunk means more DMA rounds.
+        if (const char* chunk_env = std::getenv("STRATA_STAGE_CHUNK_MIB")) {
+            const int chunk_mib = std::atoi(chunk_env);
+            if (chunk_mib > 0) chunk_bytes_ = std::max((size_t) chunk_mib << 20, one_expert);
+        }
         // With stage_read_mib the buffer's addresses are reserved for the larger size, and a read maps the rest.
         stage_narrow_ = stage_wide_ = stage_bytes_;
         if (widens && read_mib > 0)

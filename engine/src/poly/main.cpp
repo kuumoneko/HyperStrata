@@ -2559,6 +2559,7 @@ int main(int argc, char** argv) {
                 std::exit(2);
             }
         }
+        else if (a == "--kv-q4-direct") o.kv_q4_direct = true;
         else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;

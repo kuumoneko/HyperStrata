@@ -9,12 +9,21 @@
  "port": 8080,
  "args": [
    "--model", "E:\\models\\Qwen4-35B-A3B-Q3\\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
-   "--max-context", "131072",
-   "--vram-reserve-mib", "256",
-   "--kv", "q4_0",
-   "--prompt-batch", "2048",
-   "--expert-profile", "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\packs\\qwen4-35b\\expert-profile-q3.txt"
+    "--max-context", "131072",
+    "--threads", "16",
+    "--vram-reserve-mib", "256",
+    "--prompt-batch", "2048",
+    "--window", "8",
+   "--expert-profile", "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\packs\\qwen4-35b\\expert-profile-q3.txt",
+    "--tail-skip", "4",
+    "--kv", "q4_0",
+    "--expert-swaps", "0",
+    "--cache-bias", "0.02"
  ],
+  "env": { 
+    "STRATA_DEFER_RANK": "0",
+    "STRATA_WDDM_FLOOR": "0"
+  },
  "sampling": { "temperature": 0.25, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0 },
  "reasoning_budget_tokens": 2048,
  "preserve_thinking": false

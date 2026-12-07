@@ -67,7 +67,10 @@ inline void check_kernel(const char* what) {
 inline bool alloc_mapped(size_t bytes, void** h, void** d) {
     if (cudaHostAlloc(h, bytes, cudaHostAllocMapped) != cudaSuccess) return false;
     std::memset(*h, 0, bytes);
-    return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    if (cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess) return true;
+    // UVA not available (e.g., WDDM): keep host buffer, zero out device pointer
+    *d = nullptr;
+    return true;
 }
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }

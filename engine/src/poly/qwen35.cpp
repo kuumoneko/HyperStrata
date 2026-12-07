@@ -80,7 +80,7 @@ void Qwen35::load_geometry() {
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
-    if (codes_read() && (n_kv_ * head_dim_) % 32 != 0)
+    if ((codes_read() || opt_.kv_format == KvFmt::kQ4_0) && (n_kv_ * head_dim_) % 32 != 0)
         throw std::runtime_error("--kv " + std::string(opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "q8_0") +
                                  " needs n_kv*head_dim to be a multiple of 32 (ggml QK8_0 / QK4_0); this model "
                                  "has " + std::to_string(n_kv_ * head_dim_));
@@ -144,7 +144,7 @@ void Qwen35::load_layer(int il) {
     // the attention's launches read the position on the card when they are recorded; a streamed layer's are not
     // recorded (its copies from host RAM are issued from the host, in prefetch_layer() and attn_stream()).
     // BasinKV single-token decode is CUDA-graph-capturable (gated by can_record()).
-    L.fixed = true;
+    L.fixed = !basinkv_on() && kv_ring() == 0;
     if (B.gdn) {
         B.wqkv = mat("attn_qkv.weight", n_embd_, conv_dim_);
         B.wz = mat("attn_gate.weight", n_embd_, d_inner_);
@@ -187,6 +187,7 @@ int Qwen35::widest() const { return std::max(d_inner_, n_head_ * head_dim_); }
 
 // The attention layers' caches, and each recurrent layer's convolution and delta-rule state in state_.
 void Qwen35::alloc_caches() {
+    set_q4_direct();
     const int ring = kv_ring();
     if (ring > 0 && !axes_)
         std::fprintf(stderr,
@@ -244,19 +245,30 @@ void Qwen35::alloc_caches() {
             codes += 2 * width;
             scales += 2 * width / 32;
         } else if (opt_.kv_format == KvFmt::kQ4_0) {
-            // the Q4_0 rows (the whole cache unless streamed) and the Q8 codes the attention reads, dequantized from them
-            if (ring == 0) {
-                B.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
-                B.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
-            }
-            B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
-            B.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
-            B.v_codes = (int8_t*) kv_alloc(codes_row, 1);
-            B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
-            if (ring > 0 && !axes_) {
-                const size_t full = (size_t) opt_.max_context;
-                B.h_k_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention k_q4");
-                B.h_v_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention v_q4");
+            if (q4_direct()) {
+                // STRATA_KV_Q4_DIRECT: one Q4_0 copy as separate quants+scales, read by fdec_q4()/attend() as Q4_0.
+                // No packed block_q4_0 copy and no Q8 codes: 0.5625 B/val instead of 1.625.
+                B.k_codes = (int8_t*) kv_alloc(width / 2, 1);
+                B.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                B.v_codes = (int8_t*) kv_alloc(width / 2, 1);
+                B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
+            } else {
+                // the Q4_0 rows (the whole cache unless streamed) and the Q8 codes the attention reads, dequantized from them
+                if (ring == 0) {
+                    B.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
+                    B.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
+                }
+                // The Q8 codes are what attention reads: the whole context when it stays on the card, and the ring's
+                // cells (kv_alloc() caps them to kv_resident rows) when it streams.  They are needed in both cases.
+                B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
+                B.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                B.v_codes = (int8_t*) kv_alloc(codes_row, 1);
+                B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                if (ring > 0 && !axes_) {
+                    const size_t full = (size_t) opt_.max_context;
+                    B.h_k_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention k_q4");
+                    B.h_v_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention v_q4");
+                }
             }
         } else if (opt_.kv_format == KvFmt::kQ8_0) {
             B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
@@ -384,7 +396,22 @@ void Qwen35::alloc_caches() {
 }
 
 // Per-token buffers hold buf_rows_ tokens, row after row.
+void Qwen35::set_q4_direct() {
+    bool enabled = opt_.kv_q4_direct;
+    if (!enabled) {
+        const char* v = std::getenv("STRATA_KV_Q4_DIRECT");
+        enabled = v && std::atoi(v) != 0;
+    }
+    kv_q4_direct_ = enabled && opt_.kv_format == KvFmt::kQ4_0 && kv_ring() == 0 && !basinkv_on();
+#if defined(STRATA_GPU_METAL)
+    // Metal has no Q4_0 attend(): only the CUDA/HIP kernels read a Kvq4 cache.
+    if (kv_q4_direct_) std::fprintf(stderr, "strata-poly: STRATA_KV_Q4_DIRECT is not available on this backend\n");
+    kv_q4_direct_ = false;
+#endif
+}
+
 void Qwen35::assign_scratch() {
+    set_q4_direct();
     const size_t n = (size_t) buf_rows_, heads = n * n_head_ * head_dim_, kv = n * n_kv_ * head_dim_;
     // Recurrent and full-attention layers consume these temporary families in
     // separate phases on the same compute stream. Keep members within a family
@@ -440,7 +467,7 @@ void Qwen35::assign_scratch() {
         score_ = fbuf((size_t) chunk_ * n_head_ * opt_.max_context);   // else alloc_caches()'s
 #endif
         if (!scratch_alias && buf_rows_ >= kStageRows) awork_ = fbuf(heads + heads / 2 + 1 + 3 * n * n_head_);   // a prompt batch's attention
-        if (buf_rows_ >= kStageRows && codes_read()) {
+        if (buf_rows_ >= kStageRows && (codes_read() || q4_direct())) {
             // the K and V blocks a q8 prompt batch dequantizes, side by side; work_halves_ halves each
             work_halves_ = kQ8WorkRows * (size_t) n_kv_ * head_dim_;
             q8w_ = fbuf((2 * work_halves_ + 1) / 2);
@@ -545,6 +572,35 @@ void Qwen35::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
+        if (q4_direct()) {
+            // STRATA_KV_Q4_DIRECT: the device holds separate quants+scales; the file keeps the packed block_q4_0 row, so
+            // repack here (the layout on disk and card_row_bytes() do not change).  n rows of K, then of V.
+            const size_t nb = (size_t) n_kv_ * (head_dim_ / 32), qrow = nb * 16, srow = nb * sizeof(uint16_t);
+            std::vector<uint8_t> q((size_t) n * qrow), s((size_t) n * srow);
+            const auto pack = [&](const void* quants, const uint16_t* scales) {
+                if (n > 0) {
+                    ck(cudaMemcpy(q.data(), (const uint8_t*) quants + (size_t) first * qrow, (size_t) n * qrow,
+                                  cudaMemcpyDeviceToHost), "save rows q4 quants");
+                    ck(cudaMemcpy(s.data(), (const uint8_t*) scales + (size_t) first * nb, (size_t) n * srow,
+                                  cudaMemcpyDeviceToHost), "save rows q4 scales");
+                }
+                for (int64_t r = 0; r < n; ++r) {
+                    for (size_t b = 0; b < nb; ++b) {
+                        block_q4_0 blk;
+                        std::memcpy(&blk.d, s.data() + (size_t) r * srow + b * sizeof(uint16_t), sizeof(uint16_t));
+                        std::memcpy(blk.qs, q.data() + (size_t) r * qrow + b * 16, 16);
+                        std::memcpy(dst, &blk, sizeof(blk));
+                        dst += sizeof(blk);
+                    }
+                }
+            };
+            for (const Block& B : blocks_) {
+                if (!B.k_codes || n == 0) continue;
+                pack(B.k_codes, B.k_scales);
+                pack(B.v_codes, B.v_scales);
+            }
+            return;
+        }
         for (const Block& B : blocks_) {
             if ((!B.k_q4 && !B.h_k_q4) || n == 0) continue;
             if (ring > 0) {
@@ -709,6 +765,36 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
         const size_t sk = (size_t) (first - from) * q4_row, all = (size_t) count * q4_row;
+        if (q4_direct()) {
+            // STRATA_KV_Q4_DIRECT: split the file's packed block_q4_0 rows into the device's quants+scales planes.
+            const size_t nb = (size_t) n_kv_ * (head_dim_ / 32), qrow = nb * 16, srow = nb * sizeof(uint16_t);
+            std::vector<uint8_t> q((size_t) n * qrow), s((size_t) n * srow);
+            const auto unpack = [&](void* quants, uint16_t* scales) {
+                const uint8_t* p = src + sk;
+                for (int64_t r = 0; r < n; ++r) {
+                    for (size_t b = 0; b < nb; ++b) {
+                        block_q4_0 blk;
+                        std::memcpy(&blk, p, sizeof(blk));
+                        p += sizeof(blk);
+                        std::memcpy(s.data() + (size_t) r * srow + b * sizeof(uint16_t), &blk.d, sizeof(uint16_t));
+                        std::memcpy(q.data() + (size_t) r * qrow + b * 16, blk.qs, 16);
+                    }
+                }
+                if (n > 0) {
+                    ck(cudaMemcpy((uint8_t*) quants + (size_t) first * qrow, q.data(), (size_t) n * qrow,
+                                  cudaMemcpyHostToDevice), "load rows q4 quants");
+                    ck(cudaMemcpy((uint8_t*) scales + (size_t) first * nb, s.data(), (size_t) n * srow,
+                                  cudaMemcpyHostToDevice), "load rows q4 scales");
+                }
+                src += all;
+            };
+            for (const Block& B : blocks_) {
+                if (!B.k_codes || n == 0) continue;
+                unpack(B.k_codes, B.k_scales);
+                unpack(B.v_codes, B.v_scales);
+            }
+            return;
+        }
         for (const Block& B : blocks_) {
             if ((!B.k_q4 && !B.h_k_q4) || n == 0) continue;
             if (ring > 0) {
@@ -915,7 +1001,16 @@ void Qwen35::attn_store(Block& B, int64_t pos, int n) {
     if (opt_.kv_format == KvFmt::kQ4_0) {
         // the rows as Q4_0 (the cache's own), then the Q8 codes the attention reads, dequantized from them
         const int nb = kv_stride / 32;
-        if (at) {
+        if (q4_direct()) {
+            // separate quants+scales, read straight back as Q4_0: no codes to make
+            if (at) {
+                store_q4_at(k_, (uint8_t*) B.k_codes, B.k_scales, kv_stride, at, n, 0, st_);
+                store_q4_at(v_, (uint8_t*) B.v_codes, B.v_scales, kv_stride, at, n, 0, st_);
+            } else {
+                store_q4(k_, (uint8_t*) B.k_codes, B.k_scales, kv_stride, pos, n, st_);
+                store_q4(v_, (uint8_t*) B.v_codes, B.v_scales, kv_stride, pos, n, st_);
+            }
+        } else if (at) {
             store_q4_at(k_, B.k_q4, kv_stride, at, n, 0, st_);
             store_q4_at(v_, B.v_q4, kv_stride, at, n, 0, st_);
             dequant_q4_to_q8(B.k_q4, B.k_codes, B.k_scales, kv_stride, n, st_, at);
@@ -1501,32 +1596,38 @@ void Qwen35::attn(Block& B, int il, int64_t pos, int n) {
     attn_store(B, pos, n);
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = codes_read();
+    const bool q4d = q4_direct();
+    const Kvq4 kq4{(uint8_t*) B.k_codes, B.k_scales, 0}, vq4{(uint8_t*) B.v_codes, B.v_scales, 0};
     // a prompt batch through cuBLAS; a few tokens with the kernels that give a token the same bits in any company
     if (n >= kStageRows) {
         // a prompt batch: the fp16 path passes the caches where they lie (null caches and no workspace under q8);
-        // under q8 each block of K and V the products read is dequantized into q8w_ (kwork then vwork)
-        const uint16_t* kc = q8 ? nullptr : B.keys;
-        const uint16_t* vc = q8 ? nullptr : B.vals;
-        uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
-        uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
+        // under q8 (and direct q4) each block of K and V the products read is dequantized into q8w_ (kwork then vwork)
+        const uint16_t* kc = (q8 || q4d) ? nullptr : B.keys;
+        const uint16_t* vc = (q8 || q4d) ? nullptr : B.vals;
+        uint16_t* kw = (q8 || q4d) ? (uint16_t*) q8w_ : nullptr;
+        uint16_t* vw = kw ? kw + work_halves_ : nullptr;
         const size_t score_floats = (size_t) chunk_ * n_head_ * opt_.max_context;
-        if (!(fattn_ && (q8 ? fattn_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, att_,
-                                       head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
-                            : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, scale, score_,
-                                        score_floats, st_))))
+        if (!(fattn_ && !q4d && (q8 ? fattn_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, att_,
+                                               head_dim_, n_head_, n_kv_, scale, score_, score_floats, st_)
+                                    : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, scale, score_,
+                                                score_floats, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats, awork_, att_, head_dim_, n_head_, n_kv_, scale,
                          st_, 0, 0, false, q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{},
-                         q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, kw, vw, q8 ? work_halves_ : 0);
+                         q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, kw, vw, (q8 || q4d) ? work_halves_ : 0,
+                         nullptr, nullptr, nullptr, q4d ? kq4 : Kvq4{}, q4d ? vq4 : Kvq4{});
     } else if (!(fdec_ && pos >= fdec_from_ &&
-                 (q8 ? fdec_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, at,
-                                        at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
-                                        (size_t) chunk_ * n_head_ * opt_.max_context, st_)
-                              : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
-                                         n_kv_, scale, score_, (size_t) chunk_ * n_head_ * opt_.max_context, st_))))
-        attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_,
-               n_kv_, scale, st_, 0, 0, false, at, at ? room(n) : 0, /*score_floats*/ 0,
+                 (q4d ? fdec_q4(q_, kq4, vq4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_, scale,
+                                score_, (size_t) chunk_ * n_head_ * opt_.max_context, st_)
+                      : q8 ? fdec_q8(q_, Kvq8{B.k_codes, B.k_scales, kv_rs_}, Kvq8{B.v_codes, B.v_scales, kv_rs_}, pos, n, at,
+                                     at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_, scale, score_,
+                                     (size_t) chunk_ * n_head_ * opt_.max_context, st_)
+                           : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
+                                      n_kv_, scale, score_, (size_t) chunk_ * n_head_ * opt_.max_context, st_))))
+        attend(q_, (q8 || q4d) ? nullptr : B.keys, (q8 || q4d) ? nullptr : B.vals, pos, n, score_, chunk_, att_,
+               head_dim_, n_head_, n_kv_, scale, st_, 0, 0, false, at, at ? room(n) : 0, /*score_floats*/ 0,
                q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{}, nullptr,
-               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/);
+               (size_t) chunk_ * n_head_ * opt_.max_context /*part_floats: STRATA_HIP_SPLIT_ATTEND's partial sums*/,
+               nullptr, q4d ? kq4 : Kvq4{}, q4d ? vq4 : Kvq4{});
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -1544,9 +1645,12 @@ void Qwen35::attn_block_pass(Block& B, int il, int64_t pos, int n) {
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, pos, n);
     const bool q8 = codes_read();
-    attend(q_, q8 ? nullptr : B.keys, q8 ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_,
-           1.f / std::sqrt((float) head_dim_), st_, 0, 0, true, at, at ? room(n) : 0, 0,
-           q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{});
+    const bool q4d = q4_direct();
+    attend(q_, (q8 || q4d) ? nullptr : B.keys, (q8 || q4d) ? nullptr : B.vals, pos, n, score_, chunk_, att_, head_dim_,
+           n_head_, n_kv_, 1.f / std::sqrt((float) head_dim_), st_, 0, 0, true, at, at ? room(n) : 0, 0,
+           q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{}, q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{},
+           nullptr, 0, nullptr, q4d ? Kvq4{(uint8_t*) B.k_codes, B.k_scales, 0} : Kvq4{},
+           q4d ? Kvq4{(uint8_t*) B.v_codes, B.v_scales, 0} : Kvq4{});
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);
 }
@@ -1560,7 +1664,8 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
     const float scale = 1.f / std::sqrt((float) head_dim_);
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
-    const bool codes = q8 || q4;   // the attention reads Q8_0 codes (q4_0's are dequantized into them)
+    const bool q4d = q4 && q4_direct();
+    const bool codes = q8 || (q4 && !q4d);   // the attention reads Q8_0 codes (q4_0's are dequantized into them)
     const int ring = kv_ring();
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
 #if !defined(STRATA_GPU_METAL)
@@ -1699,17 +1804,28 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
             continue;
         }
         Kvq8 kq{}, vq{};
+        Kvq4 kq4{}, vq4{};
         uint16_t *kc = nullptr, *vc = nullptr;
         if (q4) {
-            // the rows as Q4_0 at their positions, then the Q8 codes the attention reads, dequantized from them
-            kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), 0};
-            vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), 0};
-            block_q4_0* kb = (block_q4_0*) seq_buf(r.seq, B.k_q4);
-            block_q4_0* vb = (block_q4_0*) seq_buf(r.seq, B.v_q4);
-            store_q4_at(k_ + i * kv, kb, (int) kv, ai, m, 0, st_);
-            store_q4_at(v_ + i * kv, vb, (int) kv, ai, m, 0, st_);
-            dequant_q4_to_q8(kb, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, m, st_, ai);
-            dequant_q4_to_q8(vb, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, m, st_, ai);
+            if (q4d) {
+                // STRATA_KV_Q4_DIRECT: the sequence's own quants+scales, read straight back as Q4_0
+                uint8_t* kqb = (uint8_t*) seq_buf(r.seq, B.k_codes);
+                uint8_t* vqb = (uint8_t*) seq_buf(r.seq, B.v_codes);
+                kq4 = {kqb, (uint16_t*) seq_buf(r.seq, B.k_scales), 0};
+                vq4 = {vqb, (uint16_t*) seq_buf(r.seq, B.v_scales), 0};
+                store_q4_at(k_ + i * kv, kqb, (uint16_t*) kq4.scales, (int) kv, ai, m, 0, st_);
+                store_q4_at(v_ + i * kv, vqb, (uint16_t*) vq4.scales, (int) kv, ai, m, 0, st_);
+            } else {
+                // the rows as Q4_0 at their positions, then the Q8 codes the attention reads, dequantized from them
+                kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), 0};
+                vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), 0};
+                block_q4_0* kb = (block_q4_0*) seq_buf(r.seq, B.k_q4);
+                block_q4_0* vb = (block_q4_0*) seq_buf(r.seq, B.v_q4);
+                store_q4_at(k_ + i * kv, kb, (int) kv, ai, m, 0, st_);
+                store_q4_at(v_ + i * kv, vb, (int) kv, ai, m, 0, st_);
+                dequant_q4_to_q8(kb, (int8_t*) kq.codes, (uint16_t*) kq.scales, (int) kv, m, st_, ai);
+                dequant_q4_to_q8(vb, (int8_t*) vq.codes, (uint16_t*) vq.scales, (int) kv, m, st_, ai);
+            }
         } else if (q8) {
             kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), kv_rs_};
             vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), kv_rs_};
@@ -1727,12 +1843,14 @@ void Qwen35::attn_rows(Block& B, int il, int n) {
         pos_ = keep;
         const size_t sf = (size_t) chunk_ * n_head_ * opt_.max_context;
         if (!(fdec_ && r.pos >= fdec_from_ &&
-              (codes ? fdec_q8(q_ + i * hq, kq, vq, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
-                                     scale, score_, sf, st_)
-                           : fdec_f16(q_ + i * hq, kc, vc, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_,
-                                      n_kv_, scale, score_, sf, st_))))
+              (q4d ? fdec_q4(q_ + i * hq, kq4, vq4, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
+                              scale, score_, sf, st_)
+                    : codes ? fdec_q8(q_ + i * hq, kq, vq, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_, n_kv_,
+                                      scale, score_, sf, st_)
+                            : fdec_f16(q_ + i * hq, kc, vc, r.pos, m, ai, sized, att_ + i * hq, head_dim_, n_head_,
+                                       n_kv_, scale, score_, sf, st_))))
             attend(q_ + i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + i * hq, head_dim_, n_head_, n_kv_, scale, st_,
-                   0, 0, false, ai, sized, 0, kq, vq);
+                   0, 0, false, ai, sized, 0, kq, vq, nullptr, 0, nullptr, q4d ? kq4 : Kvq4{}, q4d ? vq4 : Kvq4{});
     }
     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
     lin(B.wo, att_, ao_, n);

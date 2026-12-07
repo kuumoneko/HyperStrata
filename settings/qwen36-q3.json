@@ -18,11 +18,11 @@
     "--tail-skip", "4",
     "--kv", "q4_0",
     "--expert-swaps", "0",
-    "--cache-bias", "0.02",
-    "--lock-experts"
+    "--cache-bias", "0.02"
   ],
   "env": { 
-    "STRATA_DEFER_RANK": "0"
+    "STRATA_DEFER_RANK": "0",
+    "STRATA_WDDM_FLOOR": "0"
   },
   "sampling": {
     "temperature": 0.25,
