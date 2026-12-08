@@ -16,7 +16,7 @@
     "--window", "8",
     "--expert-profile", "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\packs\\qwen36-35b\\expert-profile-q3.txt",
     "--tail-skip", "4",
-    "--kv", "q4_0",
+    "--kv", "q8_0",
     "--expert-swaps", "0",
     "--cache-bias", "0.02"
   ],
@@ -25,11 +25,13 @@
     "STRATA_WDDM_FLOOR": "0"
   },
   "sampling": {
-    "temperature": 0.25,
+    "temperature": 0.3,
     "top_p": 0.9,
     "top_k": 20,
-    "min_p": 0.0,
-    "presence_penalty": 0.0
+    "min_p": 0.05,
+    "presence_penalty": 0.5,
+    "frequency_penalty": 0.25,
+    "repeat_penalty": 1.1
   },
   "reasoning_budget_tokens": 2048,
   "preserve_thinking": false
