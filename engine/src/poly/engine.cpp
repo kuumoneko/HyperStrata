@@ -2554,21 +2554,8 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         const MetaValue* nextn = file.get(name + ".nextn_predict_layers");
         if (!blocks) throw std::runtime_error("the GGUF has no " + name + ".block_count");
         // Inkling 2's loop runs on one card: a later pass of it runs the core's layers again (Inkling2::next_layer())
+        // (no more Inkling2 models — kept_lo/keep_hi/loop_runs default to 0, 0, 1)
         int keep_lo = 0, keep_hi = 0, loop_runs = 1;
-        if (inkling) {
-            const auto get_key = [&](const char* k1, const char* k2) -> const MetaValue* {
-                if (const MetaValue* v = file.get(name + "." + k1)) return v;
-                if (const MetaValue* v = file.get(name + "." + k2)) return v;
-                return nullptr;
-            };
-            const MetaValue* lo = get_key("loop.start", "loop.core_start");
-            const MetaValue* hi = get_key("loop.end", "loop.core_end");
-            const MetaValue* count = get_key("loop.count", "num_loops");
-            if (!lo || !hi) throw std::runtime_error("unsupported model: no " + name + ".loop.start and .loop.end");
-            keep_lo = (int) lo->u;
-            keep_hi = (int) hi->u;
-            loop_runs = count ? (int) count->u : 1;
-        }
         int was = 0;
         ck(cudaGetDevice(&was), "cudaGetDevice");
         starts = layer_starts(o.layer_split, file, (int) blocks->u - (nextn ? (int) nextn->u : 0), cards, keep_lo,
@@ -2590,7 +2577,7 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         Options so = o;
         if (!last) {
             so.draft = false;
-            if (!inkling) so.draft_model.clear();
+            so.draft_model.clear();
         }
         if (first) {
             so.window = first->opt_.window;   // every card's windows are the first one's
