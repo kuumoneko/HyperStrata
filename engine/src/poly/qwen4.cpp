@@ -2,10 +2,13 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 
+#include "strata/poly/cold_budget.hpp"
+
 #include "fattn.hpp"
 #include "gguf_types.hpp"
 #include "mmq.hpp"
 #include "q35_scratch_arena.hpp"
+#include "strata/poly/qwen4_kv_nvfp4.hpp"
 #include "qwen4_kernels.hpp"
 #include "runtime.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -500,6 +503,15 @@ void Qwen4::alloc_caches() {
         const size_t q4_row_bytes = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         std::fprintf(stderr, "strata-poly: Qwen4 q4_0 KV cache: %zu bytes a row (%zu K + %zu V)\n", 2 * q4_row_bytes,
                      q4_row_bytes, q4_row_bytes);
+    }
+    if (opt_.kv_format == KvFmt::kNvfp4 && !axes_) {
+        // The layout (qwen4_kv_nvfp4.hpp) is fixed; the store/read kernels are not in this build yet, so the fp16
+        // branch below allocates and the row size is reported for the kernels' turn.
+        const size_t nv_row = kv_nvfp4_row_bytes(n_kv_, head_dim_);
+        std::fprintf(stderr,
+                     "strata-poly: Qwen4 nvfp4 KV cache: %zu bytes a row, %zu bytes at %d tokens; fp16 storage in "
+                     "this build\n",
+                     nv_row, kv_nvfp4_slot_bytes(n_kv_, head_dim_, (size_t) opt_.max_context), opt_.max_context);
     }
 
     const size_t past_n = size_t(3) * conv_dim_, s_n = size_t(v_heads_) * s_dim_ * s_dim_;
@@ -1151,8 +1163,8 @@ void Qwen4::start_ple_warmer() {
         avail = kb << 10;
     }
 #endif
-    // Only warm when the host comfortably holds the entire PLE table plus >= 4 GiB headroom.
-    if (avail <= total + (size_t(4) << 30)) return;
+    // Check whether background-warming fits with pending cold-expert RAM and OS headroom.
+    if (!should_warm_ple_table(0)) return;
     ple_warm_stop_.store(false, std::memory_order_relaxed);
     const uint8_t* base = ple_table_;
     ple_warmer_ = std::thread([this, base, total] {

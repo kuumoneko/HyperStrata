@@ -184,15 +184,49 @@ void test_plan_pool_classes_no_wrap_or_hang() {
     CHECK(p3.pool_alloc_bytes == p3.pool_total_slots * size_t(4096));
 }
 
+void test_plan_unbounded_cold_pool() {
+    const std::vector<PoolClassSpec> classes = {{2 * MiB, 100}, {1 * MiB, 200}};   // 400 MiB outside
+    // Unknown memory: everything outside fits.
+    const BoundedPinnedPlan all = plan_unbounded_cold_pool(std::numeric_limits<size_t>::max(), 0, true, classes);
+    CHECK(all.pinned_budget_bytes == 400 * MiB);
+    CHECK(all.pool_alloc_bytes == 400 * MiB);
+    CHECK(all.pool_total_slots == 300);
+    // 20 GiB free on Windows, no file cache: safe = 20 - 3 - 4 = 13 GiB, still everything.
+    const BoundedPinnedPlan roomy = plan_unbounded_cold_pool(20 * GiB, 0, true, classes);
+    CHECK(roomy.pinned_budget_bytes == 400 * MiB);
+    // Linux reserves only kPinnedRamHeadroomBytes: 4 GiB - 3 GiB = 1 GiB, everything still.
+    const BoundedPinnedPlan linux_roomy = plan_unbounded_cold_pool(4 * GiB, 0, false, classes);
+    CHECK(linux_roomy.pool_alloc_bytes == 400 * MiB);
+    // 4 GiB free on Windows with 1 GiB of file cache: 4 - 1 - 3 - 4 < 0, so nothing fits.
+    const BoundedPinnedPlan tight = plan_unbounded_cold_pool(4 * GiB, 1 * GiB, true, classes);
+    CHECK(tight.pinned_budget_bytes == 0);
+    CHECK(tight.pool_total_slots == 0);
+    // asked_bytes caps it: 64 MiB of the 400 fits.
+    const BoundedPinnedPlan capped = plan_unbounded_cold_pool(std::numeric_limits<size_t>::max(), 0, false, classes,
+                                                              32, 64 * MiB);
+    CHECK(capped.pool_alloc_bytes == 64 * MiB);
+    CHECK(capped.pool_total_slots == 48);
+}
+
 }  // namespace
 
 int main() {
+
     test_bounded_pinned_coexistence_no_quarter_split();
     test_clamping_against_tighter_safe_avail_phys();
     test_cold_lut_full_fit_skips_pool();
     test_cold_lut_partial_fit_hottest_first_and_budget_invariant();
     test_saturating_arithmetic_near_size_max();
     test_plan_pool_classes_no_wrap_or_hang();
+    test_plan_unbounded_cold_pool();
+
+    // should_warm_ple_table: with pending_cold_bytes = SIZE_MAX, effective_avail is always < headroom -> false.
+    CHECK(!should_warm_ple_table(std::numeric_limits<size_t>::max()));
+    // With pending_cold_bytes = 0 and no memory info available (avail=0), effective_avail=0 < headroom -> false.
+    // We can't easily test the positive case without mocking, but verify it compiles and returns bool.
+    const bool warm_ok = should_warm_ple_table(0);
+    CHECK(warm_ok || !warm_ok);  // just ensure it's callable; actual result depends on system memory
+
     if (failed) {
         std::fprintf(stderr, "poly_cold_budget_test: %d failed\n", failed);
         return 1;

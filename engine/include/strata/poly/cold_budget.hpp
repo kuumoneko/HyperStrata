@@ -1,24 +1,38 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdio>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
 #include <vector>
 
 namespace strata::poly {
 
 inline size_t saturating_add_sz(size_t a, size_t b) {
-    return std::numeric_limits<size_t>::max() - a < b ? std::numeric_limits<size_t>::max() : a + b;
+    return (std::numeric_limits<size_t>::max)() - a < b ? (std::numeric_limits<size_t>::max)() : a + b;
 }
 
 inline size_t saturating_mul_sz(size_t a, size_t b) {
     if (a == 0 || b == 0) return 0;
-    return a > std::numeric_limits<size_t>::max() / b ? std::numeric_limits<size_t>::max() : a * b;
+    return a > (std::numeric_limits<size_t>::max)() / b ? (std::numeric_limits<size_t>::max)() : a * b;
 }
 
 // Minimum physical OS headroom preserved when pinning cold experts in RAM.
 inline constexpr size_t kPinnedRamHeadroomBytes = size_t(3) << 30;
+
+// Headroom reserved for Qwen4's mmap'd PLE table warming (4 GiB).
+inline constexpr size_t kPleWarmHeadroomBytes = size_t(4) << 30;
 inline constexpr size_t kMinPoolBudgetForPartialLut = size_t(1) << 30;
 inline constexpr size_t kMaxPartialLutPoolSlice = size_t(512) << 20;
 inline constexpr size_t kColdLutAlignBytes = 64;
@@ -58,6 +72,28 @@ inline size_t compute_unbounded_lock_cap(size_t avail_phys_bytes, size_t cached_
     const PinnedRamBudget r =
         compute_pinned_ram_budget(SIZE_MAX, avail_phys_bytes, cached_file_bytes, is_windows, headroom_bytes);
     return r.avail_known ? r.safe_avail_phys_bytes : SIZE_MAX;
+}
+
+// Checks whether background-warming of the PLE table fits with pending cold-expert RAM and OS headroom.
+inline bool should_warm_ple_table(size_t pending_cold_bytes) {
+    size_t avail = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
+#elif defined(__linux__)
+    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+        char line[128];
+        size_t kb = 0;
+        while (std::fgets(line, sizeof(line), f))
+            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
+        std::fclose(f);
+        avail = kb << 10;
+    }
+#endif
+    // On Windows we must also avoid Shared GPU Memory — reserve PLE headroom on the host side.
+    const size_t effective_avail = (avail > pending_cold_bytes) ? (avail - pending_cold_bytes) : size_t(0);
+    return effective_avail >= kPleWarmHeadroomBytes;
 }
 
 struct ColdExpertCand {
@@ -117,7 +153,7 @@ inline size_t mul_div_sz(size_t a, size_t b, size_t denom) {
 #if defined(__SIZEOF_INT128__)
     const unsigned __int128 num = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
     const unsigned __int128 q = num / denom;
-    return q > std::numeric_limits<size_t>::max() ? std::numeric_limits<size_t>::max() : static_cast<size_t>(q);
+    return q > (std::numeric_limits<size_t>::max)() ? (std::numeric_limits<size_t>::max)() : static_cast<size_t>(q);
 #else
     if constexpr (sizeof(size_t) == 8) {
         const uint64_t a_lo = static_cast<uint32_t>(a);
@@ -131,7 +167,7 @@ inline size_t mul_div_sz(size_t a, size_t b, size_t denom) {
         const uint64_t mid = (p0 >> 32) + static_cast<uint32_t>(p1) + static_cast<uint32_t>(p2);
         const uint64_t lo = (p0 & 0xFFFFFFFFULL) | (mid << 32);
         const uint64_t hi = p3 + (p1 >> 32) + (p2 >> 32) + (mid >> 32);
-        if (hi >= denom) return std::numeric_limits<size_t>::max();
+        if (hi >= denom) return (std::numeric_limits<size_t>::max)();
         uint64_t q = 0;
         uint64_t rem = hi;
         for (int bit = 63; bit >= 0; --bit) {
@@ -146,7 +182,7 @@ inline size_t mul_div_sz(size_t a, size_t b, size_t denom) {
         return static_cast<size_t>(q);
     } else {
         const uint64_t q = (static_cast<uint64_t>(a) * static_cast<uint64_t>(b)) / denom;
-        return q > std::numeric_limits<size_t>::max() ? std::numeric_limits<size_t>::max() : static_cast<size_t>(q);
+        return q > (std::numeric_limits<size_t>::max)() ? (std::numeric_limits<size_t>::max)() : static_cast<size_t>(q);
     }
 #endif
 }
@@ -200,7 +236,7 @@ inline void plan_pool_classes(size_t budget_bytes, const std::vector<PoolClassSp
         p.byte_offset = out_bytes;
         if (p.slots > 0) {
             const size_t turn = std::min(p.slots, turn_cap);
-            const size_t unheld = std::min(p.slots, std::max(turn, p.slots / 4));
+            const size_t unheld = std::min(p.slots, (std::max)(turn, p.slots / 4));
             p.prot_max = p.slots - unheld;
         }
         out_slots = saturating_add_sz(out_slots, p.slots);
@@ -283,6 +319,39 @@ inline BoundedPinnedPlan compute_bounded_pinned_plan(size_t pinned_budget_bytes,
             plan.cold_lut_alloc_bytes = saturating_add_sz(plan.cold_lut_data_bytes, kColdLutAlignBytes);
         }
     }
+    return plan;
+}
+
+// Plans the cold-expert pool where no --ram-experts bound is given: every expert outside VRAM may be pinned, less the
+// OS's headroom, the file cache Windows counts against free memory, and Qwen4's PLE warming reserve.  avail_phys of
+// SIZE_MAX (unknown) lets every outside expert fit, as compute_unbounded_lock_cap() does; asked_bytes (SIZE_MAX when
+// unset) caps the plan, and callers pass a quarter of it for the normal (not cgroup-limited) pools.
+inline BoundedPinnedPlan plan_unbounded_cold_pool(size_t avail_phys, size_t cached_file_bytes, bool is_windows,
+                                                  const std::vector<PoolClassSpec>& classes,
+                                                  size_t turn_cap = 32, size_t asked_bytes = (std::numeric_limits<size_t>::max)()) {
+    BoundedPinnedPlan plan{};
+    plan.bounded_pinned = true;
+    plan.kept_budget_bytes = 0;
+    plan.pin_raw_mmap = false;
+
+    size_t outside_raw_bytes = 0;
+    for (const PoolClassSpec& c : classes) {
+        outside_raw_bytes = saturating_add_sz(outside_raw_bytes, saturating_mul_sz(c.slot_bytes, c.outside_count));
+    }
+
+    size_t budget = outside_raw_bytes;
+    if (avail_phys != (std::numeric_limits<size_t>::max)()) {
+        const size_t headroom = saturating_add_sz(kPinnedRamHeadroomBytes, is_windows ? kPleWarmHeadroomBytes : 0);
+        const size_t effective =
+            (is_windows && avail_phys > cached_file_bytes) ? (avail_phys - cached_file_bytes) : avail_phys;
+        const size_t safe = effective > headroom ? (effective - headroom) : 0;
+        budget = std::min(budget, safe);
+    }
+    budget = std::min(budget, asked_bytes);
+
+    plan.pinned_budget_bytes = budget;
+    plan.pool_budget_bytes = budget;
+    detail::plan_pool_classes(budget, classes, turn_cap, plan.pool_classes, plan.pool_total_slots, plan.pool_alloc_bytes);
     return plan;
 }
 

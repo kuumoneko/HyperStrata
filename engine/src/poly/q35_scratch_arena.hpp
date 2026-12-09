@@ -1,4 +1,10 @@
 #pragma once
+#ifdef max
+#undef max
+#endif
+#ifdef min
+#undef min
+#endif
 
 #include <algorithm>
 #include <array>
@@ -17,7 +23,7 @@ struct Plan {
 };
 
 inline size_t plus(size_t a, size_t b) {
-    if (b > std::numeric_limits<size_t>::max() - a)
+    if (b > (std::numeric_limits<size_t>::max)() - a)
         throw std::overflow_error("scratch arena overflow");
     return a + b;
 }
@@ -41,7 +47,7 @@ Plan<A, B> plan(const std::array<size_t, A>& a, const std::array<size_t, B>& b) 
     Plan<A, B> result;
     const size_t a_size = offsets(a, result.a);
     const size_t b_size = offsets(b, result.b);
-    result.total = std::max(a_size, b_size);
+    result.total = (std::max)(a_size, b_size);
     return result;
 }
 

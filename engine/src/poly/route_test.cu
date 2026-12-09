@@ -30,14 +30,23 @@ void host_route(const float* lg, int n_expert, int n_used, int gate, float in_sc
     for (int e = 0; e < n_expert; ++e) {
         const float x = lg[e] * in_scale;
         // gate 3 (SIGMOID_LOGIT_ADD, Kolibri 1): the weight is the sigmoid of the score, the pick is on the score
-        p[e] = gate == 0 ? std::exp(x - mx)
-             : gate == 2 ? std::sqrt(x > 20.0f ? x : std::log(1.0f + std::exp(x)))
-                         : 1.f / (1.f + std::exp(-x));
-        all += p[e];
-        pick[e] = (gate == 3 ? x : p[e]) + (bias ? bias[e] : 0.f);
+        // gate 4 (SOFTMAX_LOGIT_ADD_BIAS_BEFORE_PICKS, Qwen4-35B-A3B): softmax first, then bias added to picks for Top-K selection
+        if (gate == 0 || gate == 4) {
+            p[e] = std::exp(x - mx);
+            all += p[e];
+        } else if (gate == 1) {
+            p[e] = 1.f / (1.f + std::exp(-x));
+        } else if (gate == 2) {
+            const float s = x > 20.0f ? x : std::log(1.0f + std::exp(x));
+            p[e] = std::sqrt(s);
+        } else if (gate == 3) {
+            p[e] = 1.f / (1.f + std::exp(-x));
+        }
     }
+    const float inv = (gate == 0 || gate == 4) ? (float) (1.0 / all) : 1.f;
+    for (int e = 0; e < n_expert; ++e)
+        pick[e] = (gate == 3 ? lg[e] * in_scale : p[e] * inv) + (bias ? bias[e] : 0.f);
     by = pick;
-    const float inv = gate == 0 ? (float) (1.0 / all) : 1.f;
     float sum = 0.f;
     for (int k = 0; k < n_used; ++k) {
         int best = 0;
@@ -121,6 +130,11 @@ int main() {
     bad += check(2, 256, 6, 1.f, true, false, true, 1.5f, rng);                    // DeepSeek V4
     bad += check(1, 64, 4, 1.f, true, false, true, 0.f, rng);                      // LFM2.5-24B-A2B
     bad += check(3, 384, 6, 1.f, true, false, false, 0.f, rng);                    // Kolibri 1
+
+    // Gate=4: Qwen4-35B-A3B shapes with bias (softmax first, then bias added to picks for Top-K selection)
+    std::mt19937 g4_rng(42);
+    bad += check(4, 320, 8, 0.0078125f, true, false, true, 0.f, g4_rng);           // Qwen4-35B-A3B main path
+
     if (cudaGetLastError() != cudaSuccess) {
         std::printf("CUDA error\n");
         return 2;

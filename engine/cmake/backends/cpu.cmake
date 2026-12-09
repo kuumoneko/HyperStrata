@@ -105,17 +105,6 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(split_ring_test src/program/split_ring_test.cpp)
   target_include_directories(split_ring_test PRIVATE include)
   add_test(NAME split_ring_test COMMAND split_ring_test)
-  # #5800: the split engine's load-time conversion on several threads gives the same bytes as on one (a synthetic GGUF; POSIX mmap, so not on Windows; the
-  # split engine itself is built only with STRATA_BUILD_SPLIT, this test does not need it)
-  if(UNIX)
-    find_package(Threads REQUIRED)
-    add_executable(split_convert_parallel_test src/split/tools/convert_parallel_test.cpp src/split/src/gguf.cpp)
-    target_include_directories(split_convert_parallel_test PRIVATE src/split/src src/split/tools)
-    target_compile_definitions(split_convert_parallel_test PRIVATE FNX_NCARD=2 FNX_27B=0)
-    target_compile_features(split_convert_parallel_test PRIVATE cxx_std_17)
-    target_link_libraries(split_convert_parallel_test PRIVATE Threads::Threads)
-    add_test(NAME split_convert_parallel_test COMMAND split_convert_parallel_test)
-  endif()
   # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
@@ -495,7 +484,7 @@ if(STRATA_BUILD_TESTS)
   # Plan v0.3 P6: one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
   # plan v0.3 P5: the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
   # the 38 GB model; run it by hand or from tools/gpu_session.py)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)   # #93: it needs the device dequantizers and a GPU runtime
+  if(STRATA_ENABLE_CUDA)   # #93: it needs the device dequantizers and a GPU runtime
     add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
   endif()

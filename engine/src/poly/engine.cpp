@@ -5,18 +5,8 @@
 #include "device_pick.hpp"
 #include "stage_copy.hpp"
 
-#include "deepseek4.hpp"
-#include "gemma4.hpp"
-#include "glm5next.hpp"
-#include "kolibri1.hpp"
-#include "lfm2moe.hpp"
-#include "flint.hpp"
-#include "inkling2.hpp" // its kernels: inkling2.cu, and metal/src/poly/inkling.cpp on Metal
 #include "qwen4.hpp"    // its kernels: qwen4.cu, and metal/src/poly/qwen4.cpp on Metal
-#if !defined(STRATA_GPU_METAL)
-#include "laguna.hpp"   // CUDA and HIP: its YaRN turn and softplus gate have no Metal kernels yet
 #include "expert_card.hpp"
-#endif
 #include "mmq.hpp"
 #include "qwen35.hpp"
 #include "runtime.hpp"
@@ -2494,16 +2484,15 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
     // Clover is a qwen35moe model trained to also guess a block of tokens at once (Qwen35)
     const bool qwen35 = name == "qwen35moe" || name == "clover_moe";
     const bool qwen4 = name == "qwen4exp";
-    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4 && name != "kolibri1" && name != "flint" && name != "lfm2moe" &&
-        name != "laguna" && name != "inkling2_loop" &&
-        name != "inkling2")
-        throw std::runtime_error("--kv q8_0 is supported for qwen35moe, qwen4exp, kolibri1, flint, lfm2moe, laguna and "
-                                 "Inkling 2 models in v1; this is a '" + name + "' model");
-    // q4_0 is Qwen35's, Qwen4's and Inkling 2's (the other architectures read a q8_0 cache, not this one, and would
-    // run fp16 without a word)
-    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4 && name != "inkling2_loop" && name != "inkling2")
-        throw std::runtime_error("--kv q4_0 is supported for qwen35moe, qwen4exp and Inkling 2 models in v1; this is a '" +
+    if (o.kv_format == KvFmt::kQ8_0 && !qwen35 && !qwen4)
+        throw std::runtime_error("--kv q8_0 is supported for qwen35moe and qwen4exp models; this is a '" + name + "' model");
+    // q4_0 is Qwen35's and Qwen4's
+    if (o.kv_format == KvFmt::kQ4_0 && !qwen35 && !qwen4)
+        throw std::runtime_error("--kv q4_0 is supported for qwen35moe and qwen4exp models; this is a '" +
                                  name + "' model");
+    // NVFP4's layout is Qwen4's (qwen4_kv_nvfp4.hpp); other backends keep their own 4-bit paths untouched.
+    if (o.kv_format == KvFmt::kNvfp4 && !qwen4)
+        throw std::runtime_error("--kv nvfp4 is Qwen4's in v1; this is a '" + name + "' model");
     // --kv-resident streams the attention caches from host RAM: Qwen35's and Qwen4's (kv_stage_, the pinned rows)
     if (o.kv_resident > 0 && !qwen35 && !qwen4)
         throw std::runtime_error("--kv-resident is supported for qwen35moe and qwen4exp models in v1; this is a '" +
@@ -2537,42 +2526,16 @@ std::unique_ptr<Engine> Engine::open(const Options& o) {
         if (!std::isfinite(o.basinkv_beta) || o.basinkv_beta < 0.f)
             throw std::runtime_error("--basinkv-beta must be >= 0");
     }
-    // Inkling 2: the inkling2_loop files llama.cpp runs, or Unsloth's own layout of the same weights ("inkling2")
-    const bool inkling = name == "inkling2_loop" || name == "inkling2";
-    if (o.kv_format == KvFmt::kFp8 && !inkling)
-        throw std::runtime_error("--kv fp8 is Inkling 2's; this is a '" + name + "' model");
-    // int8 and int8k are Gemma 4's: their readers are not the arithmetic q8_0's are, so a model takes one
-    // family or the other rather than a choice between them.
-    if (name != "gemma4" && (o.kv_format == KvFmt::kInt8 || o.kv_format == KvFmt::kInt8K))
-        throw std::runtime_error("--kv int8 and --kv int8k are Gemma 4's; for a qwen35moe or kolibri1 model use "
-                                 "--kv q8_0 (this is a '" + name + "' model)");
-    // route_cached(): the engine's is qwen35moe's/qwen4exp's router (softmax weights); Inkling 2 has its own
-    if (o.cache_bias > 0.f && !qwen35 && !qwen4 && !inkling)
-        throw std::runtime_error("--cache-bias is supported for qwen35moe, qwen4exp and Inkling 2 models; this is a '" +
-                                 name + "' model");
-    if ((!o.attn_requant.empty() || o.loop_bf16 || o.prompt_int8 >= 0 || o.loopcd_hidden != 0.f) && !inkling)
-        throw std::runtime_error("--attn-requant, --loop-bf16, --loopcd-hidden and --prompt-int8 / --no-prompt-int8 are Inkling 2's; this is a '" + name + "' model");
-    if (!std::isfinite(o.loopcd_hidden) || o.loopcd_hidden < 0.f || o.loopcd_hidden > 1.f)
-        throw std::runtime_error("--loopcd-hidden must be between 0 and 1");
-    if (o.expert_gpu >= 0 && (!inkling || !o.layer_split.empty()))
-        throw std::runtime_error("--expert-gpu is Inkling 2's, on one card beside it (no --layer-split); this is a '" +
+    // route_cached(): the engine's is qwen35moe's/qwen4exp's router (softmax weights)
+    if (o.cache_bias > 0.f && !qwen35 && !qwen4)
+        throw std::runtime_error("--cache-bias is supported for qwen35moe and qwen4exp models; this is a '" +
                                  name + "' model");
     if (!o.attn_requant.empty() && o.attn_requant != "q4_0" && o.attn_requant != "q5_0" &&
         o.attn_requant != "iq4_nl" && o.attn_requant != "q5_k" && o.attn_requant != "q6_k")
         throw std::runtime_error("--attn-requant takes q4_0, q5_0, q5_k, q6_k or iq4_nl");
     const auto make = [&]() -> std::unique_ptr<Engine> {
-        if (name == "glm5-next" || name == "glm5next") return std::make_unique<Glm5Next>();   // Unsloth: no hyphen
         if (qwen35) return std::make_unique<Qwen35>();
-        if (name == "gemma4") return std::make_unique<Gemma4>();
-        if (name == "deepseek4") return std::make_unique<DeepSeek4>();
-        if (name == "lfm2moe") return std::make_unique<Lfm2Moe>();
-        if (name == "flint") return std::make_unique<Flint>();
-        if (name == "kolibri1") return std::make_unique<Kolibri1>();
-        if (inkling) return std::make_unique<Inkling2>();
         if (qwen4) return std::make_unique<Qwen4>();
-#if !defined(STRATA_GPU_METAL)
-        if (name == "laguna") return std::make_unique<Laguna>();
-#endif
         throw std::runtime_error(o.model + " is a '" + name + "' model, which this engine does not run");
     };
     int cards = 1, devices = 1;
@@ -4508,21 +4471,41 @@ void Engine::load(const Options& o) {
                          plan.cold_lut_alloc_bytes >> 20, selected_lut_experts.size(), cands.size());
         } else {
             // Under a cgroup's limit (pool_uncached_) the whole budget, so that kept_ (ram_keep()) has none of it.
-            // Elsewhere a quarter, and kept_ the rest.
-            size_t want = (size_t) opt_.ram_experts_mib << 20;
-            if (!pool_uncached_) want /= 4;
-            size_t all = 0;
-            for (size_t b : outside_bytes_cls) all += b;
-            for (size_t c = 0; c < pool_sizes_.size(); ++c) {
-                PoolSize& z = pool_sizes_[c];
-                const double part = all ? (double) outside_bytes_cls[c] / (double) all : 0.0;
-                z.n = std::max<size_t>((size_t) ((double) want * part) / z.bytes, 64);
-                const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);
-                z.prot_max = z.n - std::max(turn, z.n / 4);
-                z.first = slots;
-                z.at = pool_bytes_;
-                slots += z.n;
-                pool_bytes_ += z.n * z.bytes;
+            // Elsewhere a quarter, and kept_ the rest.  With no --ram-experts bound (ram_experts_mib < 0) the
+            // unbounded planner fits what the machine's free RAM allows.
+            const bool unbounded = opt_.ram_experts_mib < 0;
+            size_t want = unbounded ? SIZE_MAX : ((size_t) opt_.ram_experts_mib << 20);
+            if (!pool_uncached_ && want != SIZE_MAX) want /= 4;
+            if (unbounded) {
+                std::vector<PoolClassSpec> specs;
+                specs.reserve(pool_sizes_.size());
+                for (size_t c = 0; c < pool_sizes_.size(); ++c)
+                    specs.push_back({pool_sizes_[c].bytes, outside_cnt_cls[c]});
+                const BoundedPinnedPlan plan = plan_unbounded_cold_pool(
+                    ram_available(), cached_file_bytes(), kIsWindows, specs, (size_t) 2 * kCpuRows * kMaxUsed, want);
+                for (size_t c = 0; c < pool_sizes_.size() && c < plan.pool_classes.size(); ++c) {
+                    PoolSize& z = pool_sizes_[c];
+                    z.n = plan.pool_classes[c].slots;
+                    z.prot_max = plan.pool_classes[c].prot_max;
+                    z.first = plan.pool_classes[c].first_slot;
+                    z.at = plan.pool_classes[c].byte_offset;
+                }
+                slots = plan.pool_total_slots;
+                pool_bytes_ = plan.pool_alloc_bytes;
+            } else {
+                size_t all = 0;
+                for (size_t b : outside_bytes_cls) all += b;
+                for (size_t c = 0; c < pool_sizes_.size(); ++c) {
+                    PoolSize& z = pool_sizes_[c];
+                    const double part = all ? (double) outside_bytes_cls[c] / (double) all : 0.0;
+                    z.n = std::max<size_t>((size_t) ((double) want * part) / z.bytes, 64);
+                    const size_t turn = std::min(z.n, (size_t) 2 * kCpuRows * kMaxUsed);
+                    z.prot_max = z.n - std::max(turn, z.n / 4);
+                    z.first = slots;
+                    z.at = pool_bytes_;
+                    slots += z.n;
+                    pool_bytes_ += z.n * z.bytes;
+                }
             }
             if (opt_.lock_experts) {
                 lut_budget_bytes = compute_unbounded_lock_cap(ram_available(), cached_file_bytes(), kIsWindows);
@@ -7337,9 +7320,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         if (defer_active) {
             const int defer_from = defer_cur ? std::min(opt_.defer_rank, n_used_) : n_used_;
             bell_ring_defer(table, d_ids_, d_wts_, n_used_, skip_from, defer_from, il, xn_, h_x_def_[0], h_x_def_[1],
-                            n_embd_, h_bell_, d_bell_seq_, st_, n);
+                            n_embd_, h_bell_, d_bell_seq_, st_, n, n_expert_);
         } else {
-            bell_ring(table, d_ids_, d_wts_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_, st_, n);
+            bell_ring(table, d_ids_, d_wts_, n_used_, skip_from, il, xn_, h_x_, n_embd_, h_bell_, d_bell_seq_, st_, n, 
+                       n_expert_);
         }
         table = d_zslots_ + (size_t) il * n_expert_;
     } else if (!all_cached()) {   // card_far_: the experts it lacks, from the mirror into the staging buffer first
@@ -7416,14 +7400,16 @@ bool Engine::bell_on(int n) const {
     return false;
 #else
     return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
-           !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump;
+           !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump &&
+           (opt_.cache_bias <= 0.f || (card_cache_bias() && cache_b_));
 #endif
 }
 
 // card_moe(1)'s test without its side effects: the doorbell, the card's slot table, no --expert-gpu.  Not with
 // --cache-bias, whose host route() biases the picks.
 bool Engine::picks_like_alone() const {
-    bool on = h_wts_ && bell_on(1) && d_slots_ && n_used_ <= card_rows() && !opt_.dump && opt_.cache_bias <= 0.f;
+    bool on = h_wts_ && bell_on(1) && d_slots_ && n_used_ <= card_rows() && !opt_.dump &&
+              (opt_.cache_bias <= 0.f || (card_cache_bias() && cache_b_));
 #if !defined(STRATA_GPU_METAL)
     on = on && !ecard_;
 #endif

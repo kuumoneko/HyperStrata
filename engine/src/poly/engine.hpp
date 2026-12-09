@@ -57,7 +57,7 @@ struct KvFull : std::runtime_error {
 /// so a model has one or the other rather than a choice between them.  Auto is resolved from model
 /// geometry before allocation on Metal; other backends default to fp16.  q4_0 is 4-bit block_q4_0.  fp8 is Inkling
 /// 2's: E4M3 codes and a float scale a head and row.
-enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5 };
+enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6 };
 
 struct Options {
 #if defined(STRATA_GPU_METAL)
@@ -652,6 +652,10 @@ protected:
     /// picks weighed as a softmax of their own scores.
     virtual void route_cached(const Layer& L, int il, const float* scores, int32_t token, int* ids, float* w,
                               float* tmp);
+    /// True: route_card() adds Options::cache_bias's bias to the picks on the card, as route_cached() does on the host,
+    /// so a cache-biased call may still take the card's picks (picks_like_alone(), bell_on()).  Reported by Qwen4,
+    /// Qwen35 and Inkling 2; the card's bias itself is there once slots_moved() has filled cache_b_.
+    virtual bool card_cache_bias() const { return false; }
     /// card_moe() has put a new set of experts in VRAM on the card (d_slots_), before the call's launches.
     virtual void slots_moved() {}
     /// A prompt batch's routing on the card: n tokens' experts and weights from their scores in rl_, n_used_ a token
@@ -1430,6 +1434,7 @@ protected:
     std::vector<int32_t> ids_, count_, first_, group_, round_, round_row_;
     std::vector<int> staged_tiles_;   ///< STRATA_POLY_STAGED_TILES: the rows that end a size class of staged experts
     std::vector<float> route_tmp_;   ///< route()'s scratch, a share for each host thread
+    float* cache_b_ = nullptr;       ///< --cache-bias: each layer's pick bias for the card, filled by slots_moved()
     std::vector<float> bias_rl_;     ///< one token's scores or pick bias with Options::cache_bias (route_cached())
     struct Run {
         int c, j, m, most;   ///< the rows' class, its first cached expert and how many, the most rows one has
