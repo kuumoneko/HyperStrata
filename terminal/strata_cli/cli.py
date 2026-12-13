@@ -86,6 +86,8 @@ def parser() -> argparse.ArgumentParser:
                        help="human output, JSON plan, or JSONL foreground lifecycle")
     serve.add_argument("--json", action="store_true", help="alias for --plan --output json")
     serve.add_argument("--quiet", action="store_true", help="suppress human informational output")
+    serve.add_argument("--fresh-log", action="store_true",
+                       help="clear the run config's log files before starting (the server appends by default)")
 
     profile = sp.add_parser("profile", help="edit saved serving overrides outside setup's run config")
     profile_sp = profile.add_subparsers(dest="profile_command", required=True)
@@ -840,6 +842,8 @@ def _launch_plan(ref: str, cli: argparse.Namespace | None = None) -> tuple[dict,
             server_args += [flag, str(values[key])]
     if values["offline"]:
         server_args.append("--offline")
+    if cli is not None and getattr(cli, "fresh_log", False):
+        server_args.append("--fresh-log")
     if origins["batch_telemetry"] not in ("run_config", "default"):
         server_args.append("--batch-telemetry" if values["batch_telemetry"] else "--no-batch-telemetry")
     ready_path = None
