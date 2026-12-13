@@ -363,7 +363,7 @@ function validateMessages(messages: any[]): string | null {
     if (!msg.role || !validRoles.has(msg.role)) {
       return `invalid role: "${msg?.role}". Must be one of: system, user, assistant, tool`;
     }
-    if (msg.role === "tool" && typeof msg.tool_call_id !== "string") {
+    if (msg.role === "tool" && (!msg.tool_call_id || typeof msg.tool_call_id !== "string")) {
       return 'tool messages require a non-empty "tool_call_id" string';
     }
   }
@@ -572,7 +572,7 @@ async function handleChatCompletions(
 
   if (stream) {
     // Streaming: yield initial chunk, then stream tokens decoded in batches
-    const gen = runStreaming(engine, tokenIds, maxTokens, sampling, parser);
+    const gen = runStreaming(engine, codec, tokenIds, maxTokens, sampling, parser);
     const headers: Record<string, string> = {
       "Content-Type": "text/event-stream",
       "Cache-Control": "no-cache",
@@ -581,15 +581,23 @@ async function handleChatCompletions(
     return new Response(streamToSSE(gen), { headers });
   } else {
     // Non-streaming: collect all events, decode once, feed through parser
+    const generatedTokens: number[] = [];
     for await (const ev of engine.run(tokenIds, maxTokens, sampling)) {
-      for (const chunk of parser.feed(ev)) { /* consume */ }
+      if (ev.type === "token") {
+        generatedTokens.push(ev.id);
+      } else {
+        for (const chunk of parser.feed(ev)) { /* consume */ }
+      }
     }
     // Decode the full generated text and feed it to the parser
-    // We don't have the generated tokens separately — they're embedded in the stream.
-    // For non-streaming we can use the parser's finalize() which relies on internal state.
-    // But since we haven't called processText(), the state is empty.
-    // We need to handle this by collecting tokens during the run.
-    // Fallback: just return a basic response with usage info.
+    if (generatedTokens.length > 0) {
+      try {
+        const decoded: any = await codecCall(codec, "decode", { ids: generatedTokens });
+        const text = typeof decoded === "object" ? (decoded.text ?? "") : String(decoded);
+        for (const chunk of parser.processText(text)) { /* consume */ }
+      } catch { /* ignore transient decode errors */ }
+    }
+    // Build response from parser's accumulated state
     const result = parser.finalize();
     const finishReason = parser.finished ? "stop" : "error";
     const resp: any = {
@@ -628,6 +636,7 @@ function* makeOpenAIDeltaChunk(text: string): OpenAIChunk {
 /** Stream mode: accumulate tokens from the engine, decode in batches, feed through the parser. */
 async function* runStreaming(
   engine: StrataEngine,
+  codec: CodecHandle,
   promptTokens: number[],
   maxNew: number,
   sampling: Record<string, unknown>,
@@ -645,7 +654,7 @@ async function* runStreaming(
       // Periodically: decode full accumulated sequence, find delta, feed to parser
       if (allTokens.length % DECODE_BATCH_SIZE === 0 || ev.type === "done") {
         try {
-          const fullText: any = await codecCall((engine as any)._codec!, "decode", { ids: [...allTokens] });
+          const fullText: any = await codecCall(codec, "decode", { ids: [...allTokens] });
           const decoded = typeof fullText === "object" ? (fullText.text ?? "") : String(fullText);
           const delta = decoded.slice(lastFullDecoded.length);
           if (delta) {
@@ -704,7 +713,7 @@ async function handleResponses(
   const parser = new OutputParser({ arch: arch as "qwen4exp" | null, stream: true });
 
   // Run engine and stream responses-format events (uses same pipeline as chat)
-  const gen = runStreaming(engine, tokenIds, maxTokens, sampling, parser);
+  const gen = runStreaming(engine, codec, tokenIds, maxTokens, sampling, parser);
   const headers: Record<string, string> = {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
