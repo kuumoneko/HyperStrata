@@ -329,7 +329,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals)
+                            tool_choice_of, unmark_think_literals, _inject_qwen4_xml_hint, _normalize_bare_function_tag)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -6647,7 +6647,7 @@ class Service:
             self._tpl_cache_put(self._render_inc_cache, (n_msg, eff_key), (_freeze_val(filtered), raw))
         return raw + INK_TEXT_OPEN if off else raw
 
-    def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool) -> str:
+    def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool, arch: str | None = None) -> str:
         filtered = _filter_empty_turns(messages)
         kw_no_agp = {k: v for k, v in kw.items() if k != "add_generation_prompt"}
         tools_key = _freeze_val(tools) if tools else ()
@@ -6685,11 +6685,11 @@ class Service:
                     (t := _text_of(last_m.get("content")).strip()).startswith("<tool_response>") and t.endswith("</tool_response>")
                 )):
                     sentinel_user = {"role": "user", "content": "__STRATA_SENTINEL__"}
-                    s_full = self.template.render([sentinel_user] + filtered[k_len:], tools=None, add_generation_prompt=agp, **kw_no_agp)
+                    s_full = self.template.render([sentinel_user] + filtered[k_len:], tools=None, add_generation_prompt=agp, arch=arch, **kw_no_agp)
                     if s_full.startswith(sentinel_prefix):
                         prompt = prefix_no_agp + s_full[len(sentinel_prefix):]
         if prompt is None:
-            prompt = self.template.render(filtered, tools=tools, add_generation_prompt=agp, **kw_no_agp)
+            prompt = self.template.render(filtered, tools=tools, add_generation_prompt=agp, arch=arch, **kw_no_agp)
         # Store immutable prefix boundary
         if self._render_inc_cache is not None and n_msg > num_sys and not any(
             isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[num_sys:]
@@ -6709,7 +6709,7 @@ class Service:
                     self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt[:-len(gen_suffix)]))
         return prompt
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
+    def render_prompt(self, messages, tools, kwargs, arch: str | None = None) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
@@ -6745,8 +6745,8 @@ class Service:
         )
         if not self.effort_end or (not off and effort in (None, "", "xhigh", "high")):
             if qwen_inc_ok:
-                return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
-            prompt = self.template.render(messages, tools=tools, **kwargs)
+                return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)), arch=arch)
+            prompt = self.template.render(messages, tools=tools, add_generation_prompt=True, arch=arch, **kwargs)
             if self.call_format == "gemma":
                 return gemma_model_turn(prompt, not off)
             # GLM's template has no switch for thinking and always ends on an open <think>: closing it at once is
@@ -6754,14 +6754,14 @@ class Service:
             return prompt + "</think>" if off and prompt.endswith("<think>") else prompt
         base = {k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
         if getattr(self.template, "_effort_only_at_agp", False):
-            history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
-                self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
+            history = self._render_qwen_cached(messages, tools, base, False, arch=arch) if qwen_inc_ok else \
+                self.template.render(messages, tools=tools, add_generation_prompt=False, arch=arch, **base)
             _, gen_suffix = self._qwen_const_parts({k: v for k, v in kwargs.items() if k != "add_generation_prompt"})
             tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
             return history + tail + gen_suffix
-        history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
-        full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
-        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
+        history = self.template.render(messages, tools=tools, add_generation_prompt=False, arch=arch, **base)
+        full = self.template.render(messages, tools=tools, add_generation_prompt=True, arch=arch, **kwargs)
+        mine = self.template.render(messages, tools=tools, add_generation_prompt=False, arch=arch, **kwargs)
         if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
             return full
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
@@ -6784,6 +6784,9 @@ class Service:
                 return list(hit[0])
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                             keep_tool_wrap=not self.qwen4)
+        # #qwen4exp: inject XML tool-call syntax hint for qwen4exp models with tools (input guard)
+        if self.model_arch == "qwen4exp" and len(marked_tools or []):
+            _inject_qwen4_xml_hint(marked)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
@@ -7508,7 +7511,7 @@ class Service:
         parser = self.parser_cls(thinking=thinking, tools=with_history_tools(tools, sampling), stream_tools=True,
                                  recover=self.tool_call_recovery, declared_only=declared_only,
                                  deferred=deferred or self.undeclared_tool_calls == "call",   # #4622: opt-in, as for a deferred tool
-                                 call_format=self.call_format, opened=opened, compact_think=self.compact_think)
+                                 call_format=self.call_format, opened=opened, compact_think=self.compact_think, arch=self.model_arch)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
         thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
@@ -7948,7 +7951,7 @@ class Service:
                                                              declared_only=declared_only,
                                                              deferred=deferred or self.undeclared_tool_calls == "call",
                                                              call_format=self.call_format,
-                                                             compact_think=self.compact_think)
+                                                             compact_think=self.compact_think, arch=self.model_arch)
                                     detok, tail, parser_done, force, budget = Detokenizer(self.tok), "", False, None, None
                                     if forced_text:     # a forced call (tool_choice): its opening again, read as
                                         for ev in cut(parser.feed(forced_text)):     # if the model had written it
@@ -10733,6 +10736,34 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 pass
 
 
+def clear_run_logs(cfg: dict) -> None:
+    """--fresh-log (main()): clear this run's log files before anything opens one, so the start writes a fresh log.
+    The base log and the split engines' (.prefill.log, .decode.log) and the replicas' (.r0.log, .r1.log, ...) variants.
+    An absent file is simply made; a file that cannot be cleared (a lock or no permission) is said and never stops the
+    start."""
+    log = cfg.get("log")
+    if not log:
+        return
+    paths = [log]
+    try:
+        from serve import split as sp, replicas as rp
+        if cfg.get("split_serve"):
+            paths += [sp._suffixed(log, "prefill"), sp._suffixed(log, "decode")]
+        paths += [rp._suffixed(log, i) for i in range(len(rp.gpu_groups(cfg) or ()))]
+    except Exception:                                   # noqa: BLE001 - a bad replicas/split config is said where it is used
+        pass
+    seen = set()
+    for path in paths:
+        if not path or path in seen:
+            continue
+        seen.add(path)
+        try:
+            with open(path, "w"):                       # "w" empties it; an absent file is simply made
+                pass
+        except OSError as e:
+            print(f"[strata] --fresh-log could not clear {path}: {e.strerror or e}", flush=True)
+
+
 def run_config(path, overrides: dict | None = None) -> dict:
     """A run config as the server uses it, at the start and at every switch to it (#37): read_config(), an option
     written as one entry of "args" split (#2267), "--reasoning-effort" lifted out of them (#1641), and the command
@@ -11136,6 +11167,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="opt in to low-rate engine decode-window samples for /v1/telemetry")
     ap.add_argument("--offline", action="store_true",
                     help="do not fetch remote image URLs or start MCP/tool subprocesses")
+    ap.add_argument("--fresh-log", action=argparse.BooleanOptionalAction, default=None,
+                    help="clear this run's log files (and its split and replica variants) before starting; "
+                    "--no-fresh-log keeps them (the default)")
     ap.add_argument("--gpu", help="the GPU to run on, as nvidia-smi numbers them, or several for a layer split "
                                   "(\"0,2\"; also \"gpu\" in the config)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
@@ -11369,6 +11403,8 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         cfg = apply_vision_defaults(with_component_engine(cfg))
         _start_options.update(offline=a.offline, batch_telemetry=a.batch_telemetry)
         lazy = a.lazy or cfg.get("lazy_load") is True
+        if a.fresh_log:                                # clear the log before any handle opens one (appendlog shares it)
+            clear_run_logs(cfg)
         env = child_env(cfg, offline=a.offline)        # for the monitor's lines below; start_model() makes the engine's own
         # one start for the first model and for a switch to another: start_model()
         engine, vision, sampling_defaults, effort_end, groups = start_model(cfg, tok, lazy)

@@ -137,10 +137,12 @@ class ChatTemplate:
         return off_prompt.endswith("<think></think>")
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
-               **kwargs) -> str:
+               arch: str | None = None, **kwargs) -> str:
         # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = _filter_empty_turns(messages)
+        if arch == "qwen4exp" and tools:
+            _inject_qwen4_xml_hint(messages)
         if getattr(self, "compact_think", False):
             messages = _split_inline_think(messages)
         if self._is_hy4 and kwargs:
@@ -2242,7 +2244,8 @@ class OutputParser:
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False,
+                 arch: str | None = None):
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
@@ -2280,6 +2283,8 @@ class OutputParser:
         # newlines the answer starts with are dropped: LFM2 writes one after the </think> its prompt ends on
         self.lead = self.state == "content"
         self.schemas = {t.get("name"): t for t in tools or []}
+        # #qwen4exp: model architecture for output XML auto-repair (guard #2)
+        self.arch = arch
         # #4663: the request defers tools (Anthropic's tool search, see anthropic_tools): the client holds back more tools
         # than it declares, so a call for an undeclared name is a call too - Claude Code runs it, where text ended the turn.
         self.deferred = deferred
@@ -3651,6 +3656,20 @@ class OutputParser:
         name = raw_name.strip()
         name = self.aliases.get(name, name)
         bare, self.bare = self.bare, False
+        # #qwen4exp: output XML auto-repair (guard #2): normalize a bare <function> tag before parsing
+        if self.arch == "qwen4exp":
+            _body = _normalize_bare_function_tag(body)
+            if _body is not None:
+                if not _body.strip():
+                    # Nested garbage with nothing left after stripping: drop the call instead of emitting its raw tags
+                    self._reset_scan()
+                    self.state = "content"
+                    return []
+                body = _body
+                # Update raw_name after normalization since the body changed
+                raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
+                name = raw_name.strip()
+                name = self.aliases.get(name, name)
         try:
             if raw_name != raw_name.strip() and name not in self.schemas:
                 raise ValueError("whitespace tool name is not declared")
@@ -3682,10 +3701,10 @@ class JsonOutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False, arch: str | None = None):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, call_format=call_format, opened=opened,
-                         compact_think=compact_think)
+                         compact_think=compact_think, arch=arch)
 
 
 INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
@@ -3904,11 +3923,11 @@ class Hy4OutputParser(OutputParser):
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
-                 call_format: str = "function", opened: bool = False, compact_think: bool = False):
+                 call_format: str = "function", opened: bool = False, compact_think: bool = False, arch: str | None = None):
         # (PolyStrata's server names every parser's call form and an opened reasoning block; the dialect turns Hy4's
         # tags into the function form, so this one always reads that form, as the Strata project's does)
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred)
+                         declared_only=declared_only, deferred=deferred, arch=arch)
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 
@@ -3919,6 +3938,120 @@ class Hy4OutputParser(OutputParser):
         tail = self._dialect.feed("", final=True)
         out = super().feed(tail) if tail else []
         return out + super().finish(reason)
+
+
+def _inject_qwen4_xml_hint(messages: list[dict]) -> bool:
+    r"""#qwen4exp: append an XML tool-call syntax reminder + few-shot examples to the system message so OpenCode sessions
+    never fail on malformed first-turn <tool_call> tags.  Gated strictly by arch == 'qwen4exp' in ChatTemplate.render().
+    Skips injection if already present to avoid duplicates."""
+    HINT = ("You are an AI assistant that uses XML <tool_call> blocks to invoke functions.\n"
+            "Write each call exactly like this (no bare &lt;function&gt; without a name, no nested &lt;parameter&gt; tags):\n"
+            "<tool_call>\n<function=read>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>\n\n"
+            "Examples of correct calls:\n"
+            "- read:   <tool_call>\n<function=read>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>\n"
+            "- grep:   <tool_call>\n<function=grep>\n<parameter=pattern>\nhello\n</parameter>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>\n"
+            "- glob:   <tool_call>\n<function=glob>\n<parameter=path>\nsrc/\n<parameter=pattern>\n*.py\n</parameter>\n</function>\n</tool_call>\n"
+            "- edit:   <tool_call>\n<function=edit>\n<parameter=path>\nfile.py\n<parameter=old_string>\nfoo\n</parameter>\n<parameter=new_string>\nbar\n</parameter>\n</function>\n</tool_call>\n"
+            "- write:  <tool_call>\n<function=write>\n<parameter=path>\nnew.txt\n<parameter=content>\ntext\n</parameter>\n</function>\n</tool_call>\n"
+            "- shell:  <tool_call>\n<function=shell>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>\n"
+            "- execute:<tool_call>\n<function=execute>\n<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>\n"
+            "- question:<tool_call>\n<function=question>\n<parameter=question>\nWhat is 2+2?\n</parameter>\n</function>\n</tool_call>\n"
+            "- skill:  <tool_call>\n<function=skill>\n<parameter=id>\nmy-skill\n</parameter>\n</function>\n</tool_call>\n"
+            "- subagent:<tool_call>\n<function=subagent>\n<parameter=prompt>\nexplore the codebase\n</parameter>\n</function>\n</tool_call>\n"
+            "- webfetch:<tool_call>\n<function=webfetch>\n<parameter=url>\nhttps://example.com\n</parameter>\n</function>\n</tool_call>\n"
+            "- websearch:<tool_call>\n<function=websearch>\n<parameter=query>\nlatest news\n</parameter>\n</function>\n</tool_call>\n\n"
+            "FORBIDDEN:\n- A bare &lt;function&gt; with no name (e.g. &lt;function&gt;\n) is invalid.\n"
+            "- A nested &lt;parameter&gt;&lt;parameter=...&gt; tag is invalid.\n")
+
+    # Find the first system message and append the hint if tools are present
+    for i, m in enumerate(messages):
+        if not (isinstance(m, dict) and m.get("role") == "system"):
+            continue
+        content = m.get("content", "")
+        if isinstance(content, list):
+            # /v1/responses instructions given as parts: check the text parts for the marker, then add the hint as a
+            # leading text part instead of stringifying the list into the prompt.
+            if any(isinstance(p, dict) and p.get("type") == "text" and "XML <tool_call> blocks" in str(p.get("text", ""))
+                   for p in content):
+                return True  # already done
+            content.insert(0, {"type": "text", "text": HINT})
+            return True
+        content = str(content or "")
+        # Skip if already injected: the marker lives in HINT itself, so a second pass never duplicates it
+        if "XML <tool_call> blocks" in content:
+            return True  # already done
+        m["content"] = f"\n\n{HINT}" + ("\n\n" + content.lstrip() if content else f"\n\n{HINT}")
+        return True
+    # No system message (e.g. /v1/responses or /v1/messages without instructions/system): add one carrying the hint,
+    # so the guard covers every endpoint; the marker in HINT keeps later passes from duplicating it.
+    messages.insert(0, {"role": "system", "content": HINT})
+    return True
+
+
+def _normalize_bare_function_tag(body: str) -> str | None:
+    r"""#qwen4exp: normalize a malformed <tool_call> body that has a bare <function> tag (no name) but valid parameters.
+    Tries to infer the function name from the parameter names.  Returns the normalized body or None if unresolvable."""
+    import re
+
+    # Check if this is a malformed call: starts with <function> without a name/equals
+    if not re.search(r"<function>", body.strip()):
+        return None  # no bare <function> tag found
+
+    # Check if it's a proper call with a name - leave it alone
+    if re.search(r"<function=[^<>\s]+>", body):
+        return None  # proper format, no need to fix
+
+    # It's a malformed call: extract the parameters and try to match them to declared tools
+    # Look for all <parameter=NAME> tags
+    params = re.findall(r"<parameter=([^<>]+?)>(?:\s*</parameter>)?", body)
+    if not params:
+        # Nested garbage: repeated <tool_call> or <function> tags with no valid <parameter=...> -
+        # strip the malformed repetition so the raw tags never pollute the assistant history;
+        # an empty result makes _finish_call drop the call entirely.
+        if len(re.findall(r"<tool_call\b", body)) >= 2 or body.count("<function>") >= 2:
+            return re.sub(r"</?(?:tool_call|function)>", "", body).strip()
+        return None  # no parameters either - can't recover
+
+    # Common parameter-to-function mappings used by OpenCode tools
+    PARAM_TO_FUNC = {
+        # read/grep/glob/edit/write/shell/execute/question/skill/subagent/webfetch/websearch
+        "path": ("read", "glob", "edit", "write"),  # ambiguous - needs more context
+        "pattern": ("grep",),
+        "command": ("shell",),
+        "code": ("execute",),
+        "question": ("question",),
+        "id": ("skill",),  # skill id
+        "prompt": ("subagent",),
+        "url": ("webfetch",),
+        "query": ("websearch",),
+        "old_string": ("edit",),
+        "new_string": ("edit",),
+        "content": ("write",),
+        "file_path": ("read", "edit", "write"),
+        "files": ("glob", "grep", "edit", "write"),
+        "text": ("write", "edit"),
+        "name": None,  # too generic
+        "input": None,  # too generic
+    }
+
+    # Try to find a unique function based on the parameters
+    func_candidates = set()
+    for param in params:
+        if param in PARAM_TO_FUNC:
+            candidates = PARAM_TO_FUNC[param]
+            if candidates is None:
+                continue  # skip too-generic params
+            elif candidates is not None:
+                func_candidates.update(candidates or set())
+
+    if len(func_candidates) == 1:
+        # Exactly one candidate - use it
+        func_name = next(iter(func_candidates))
+        # Replace <function> with <function=NAME>
+        body = re.sub(r"<function>", f"<function={func_name}>", body, count=1)
+        return body
+
+    return None  # can't determine unambiguously
 
 
 def parser_for_template(source: str | None):
