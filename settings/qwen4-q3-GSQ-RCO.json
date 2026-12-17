@@ -1,0 +1,40 @@
+{
+  "exe": "F:\\Hyper Strata\\bin\\strata-poly.exe",
+  "cwd": "F:\\Hyper Strata",
+  "tokenizer": "F:\\Hyper Strata\\packs\\qwen4-35b-GSQ-RCO\\tokenizer",
+  "model_name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+  "display_name": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS",
+  "arch": "qwen4exp",
+  "log": "F:\\Hyper Strata\\logs\\qwen4-GSQ-RCO.log",
+  "port": 8080,
+  "args": [
+    "--model", "E:\\models\\Qwen4-35B-A3B-GSQ-RCO-Q3\\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+    "--max-context", "131072",
+    "--threads", "16",
+    "--vram-reserve-mib", "256",
+    "--prompt-batch", "2048",
+    "--window", "8",
+    "--expert-profile", "F:\\Hyper Strata\\packs\\qwen4-35b-GSQ-RCO\\expert-profile-q3.txt",
+    "--tail-skip", "6",
+    "--kv", "q4_0",
+    "--expert-swaps", "32",
+    "--cache-bias", "0.03"
+  ],
+  "env": {
+    "STRATA_DEFER_RANK": "0",
+    "STRATA_WDDM_FLOOR": "0"
+  },
+  "sampling": {
+    "temperature": 0.5,
+    "top_p": 0.9,
+    "top_k": 20,
+    "min_p": 0.05,
+    "repetition_penalty": 1.02,
+    "presence_penalty": 0.0,
+    "frequency_penalty": 0.02,
+    "penalty_last_n": 384
+  },
+  "reasoning_budget_tokens": 2048,
+  "reasoning_loop_recovery": "stop",
+  "preserve_thinking": false
+}

@@ -132,3 +132,4 @@ node_modules/
 
 # Local task tracking files (not part of the project)
 TODO.md
+/backup1

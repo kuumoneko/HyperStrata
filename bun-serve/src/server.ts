@@ -352,6 +352,65 @@ async function* streamToSSE(
   }
 }
 
+// Emit exact OpenAI Responses API (Events) format that @ai-sdk/openai expects.
+async function* streamResponsesToSSE(
+  gen: AsyncGenerator<OpenAIChunk | ResponsesDelta>,
+  requestId: string,
+  model: string,
+): AsyncGenerator<string> {
+  const created = Math.floor(Date.now() / 1000);
+  const baseResponse = () => ({
+    id: requestId,
+    object: "response",
+    created_at: created,
+    model,
+    status: "in_progress",
+    output: [],
+  });
+
+  // 1. response.created
+  yield `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: baseResponse() })}\n\n`;
+
+  let contentAccumulated = "";
+  let reasoningAccumulated = "";
+  for await (const chunk of gen) {
+    const c: any = chunk;
+    // Reasoning deltas (from parser text_delta with item_id "reasoning")
+    if (c.type === "text_delta" && c.item_id === "reasoning" && typeof c.text === "string") {
+      reasoningAccumulated += c.text;
+      yield `event: response.reasoning_text.delta\ndata: ${JSON.stringify({ type: "response.reasoning_text.delta", delta: c.text, item_id: "reasoning" })}\n\n`;
+      continue;
+    }
+    // Content text: ResponsesDelta.text or OpenAI chunk delta.content
+    const text: string | undefined = (typeof c.text === "string" ? c.text : undefined)
+      ?? c.choices?.[0]?.delta?.content;
+    if (text) {
+      contentAccumulated += text;
+      yield `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: text, item_id: "msg_0", output_index: 0, content_index: 0 })}\n\n`;
+    }
+  }
+
+  // 2. response.completed with final assembled output
+  const completedResponse = {
+    id: requestId,
+    object: "response",
+    created_at: created,
+    model,
+    status: "completed",
+    output: [
+      {
+        id: "msg_0",
+        type: "message",
+        role: "assistant",
+        status: "completed",
+        content: [{ type: "output_text", text: contentAccumulated, annotations: [] }],
+      },
+    ],
+  };
+  yield `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: completedResponse })}\n\n`;
+  yield `data: [DONE]\n\n`;
+}
+
 // ── Request validation ──────────────────────────────────────────────────
 
 function validateMessages(messages: any[]): string | null {
@@ -597,6 +656,7 @@ async function handleChatCompletions(
         for (const chunk of parser.processText(text)) { /* consume */ }
       } catch { /* ignore transient decode errors */ }
     }
+    for (const _c of parser.flush()) { /* consume */ }
     // Build response from parser's accumulated state
     const result = parser.finalize();
     const finishReason = parser.finished ? "stop" : "error";
@@ -652,7 +712,7 @@ async function* runStreaming(
     if (ev.type === "token") {
       allTokens.push(ev.id);
       // Periodically: decode full accumulated sequence, find delta, feed to parser
-      if (allTokens.length % DECODE_BATCH_SIZE === 0 || ev.type === "done") {
+      if (allTokens.length % DECODE_BATCH_SIZE === 0) {
         try {
           const fullText: any = await codecCall(codec, "decode", { ids: [...allTokens] });
           const decoded = typeof fullText === "object" ? (fullText.text ?? "") : String(fullText);
@@ -670,7 +730,26 @@ async function* runStreaming(
       for (const chunk of parser.feed(ev)) {
         if (chunk) yield chunk;
       }
+    } else if (ev.type === "done") {
+      // Flush remaining tokens that weren't part of a full batch (< DECODE_BATCH_SIZE)
+      if (allTokens.length > 0) {
+        try {
+          const fullText: any = await codecCall(codec, "decode", { ids: [...allTokens] });
+          const decoded = typeof fullText === "object" ? (fullText.text ?? "") : String(fullText);
+          const delta = decoded.slice(lastFullDecoded.length);
+          if (delta) {
+            for (const chunk of parser.processText(delta)) {
+              if (chunk) yield chunk;
+            }
+            lastFullDecoded = decoded;
+          }
+        } catch { /* ignore transient decode errors */ }
+      }
     }
+  }
+  // Flush any trailing buffered text before finalizing
+  for (const chunk of parser.flush()) {
+    if (chunk) yield chunk;
   }
   // Finalize the parser state
   for (const chunk of parser.feed({ type: "done", generated: 0, promptTokens: 0, promptMs: 0, decodeMs: 0, finish: "stop" })) {
@@ -712,14 +791,14 @@ async function handleResponses(
   const stream = true; // Responses API defaults to streaming
   const parser = new OutputParser({ arch: arch as "qwen4exp" | null, stream: true });
 
-  // Run engine and stream responses-format events (uses same pipeline as chat)
+  // Run engine and stream proper OpenAI Responses API (Events) format
   const gen = runStreaming(engine, codec, tokenIds, maxTokens, sampling, parser);
   const headers: Record<string, string> = {
     "Content-Type": "text/event-stream",
     "Cache-Control": "no-cache",
     "Connection": "keep-alive",
   };
-  return new Response(streamToSSE(gen), { headers });
+  return new Response(streamResponsesToSSE(gen, `resp_${Date.now()}`, modelId || "qwen4"), { headers });
 }
 
 // ── Response helpers ────────────────────────────────────────────────────

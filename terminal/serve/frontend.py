@@ -142,7 +142,7 @@ class ChatTemplate:
         # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = _filter_empty_turns(messages)
         if arch == "qwen4exp" and tools:
-            _inject_qwen4_xml_hint(messages)
+            _inject_qwen4_flat_hint(messages)
         if getattr(self, "compact_think", False):
             messages = _split_inline_think(messages)
         if self._is_hy4 and kwargs:
@@ -2692,6 +2692,7 @@ class OutputParser:
         self.spname = None
         self.sraw_pname = ""
         self.svstart = 0
+        self._flat_body = False      # #qwen4exp: flat-format body detected; skip XML streaming scan
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
@@ -3652,6 +3653,29 @@ class OutputParser:
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
         parse is the text it is instead of an error that ends the request."""
+        # #qwen4exp: try flat-format first (e.g. `tool: read\nfilePath: ...`); fall back to XML for non-qwen4exp or when parsing fails
+        if self.arch == "qwen4exp":
+            flat_name = flat_tool_name(body)
+            if flat_name:  # non-empty means the body is flat format
+                try:
+                    name = self.aliases.get(flat_name, flat_name)
+                    # Guard: whitespace-normalized names only work for declared tools
+                    if flat_name != flat_name.strip() and name not in self.schemas:
+                        pass  # fall through to XML below
+                    else:
+                        call = parse_flat_tool_call(body, self.schemas.get(name))
+                        call.name = name
+                        if self.scall is not None:
+                            call.id = self.scall.id
+                        self._reset_scan()
+                        self.state, self.lead = "content", True
+                        return [Event("tool_call", call=call)]
+                except ValueError:
+                    if not self.recover:
+                        raise
+                    self._reset_scan()
+                    self.state = "content"
+                    return [Event("content", self._track(CALL_START + body + CALL_END))]
         raw_name = body.strip()[len(FUNC_START):].split(">", 1)[0]
         name = raw_name.strip()
         name = self.aliases.get(name, name)
@@ -3940,28 +3964,117 @@ class Hy4OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
-def _inject_qwen4_xml_hint(messages: list[dict]) -> bool:
-    r"""#qwen4exp: append an XML tool-call syntax reminder + few-shot examples to the system message so OpenCode sessions
+# #qwen4exp: flat-format parsing helpers
+FLAT_TOOL_RE = re.compile(r"^[ \t]*tool[ \t]*:[ \t]*(.*)$")
+FLAT_LINE_RE = re.compile(r"^[ \t]*([A-Za-z_][A-Za-z0-9_.\-]*)[ \t]*:[ \t]?(.*)$")
+FLAT_BLOCK_RE = re.compile(r"^[ \t]*<([A-Za-z_][A-Za-z0-9_.\-]*)>[ \t]*$")
+
+
+def flat_tool_name(body: str) -> str:
+    """#qwen4exp: the `tool: NAME` of a flat call body, or "" when the first line of the body is not one (a legacy
+    `<function=...>` body, prose, or a call whose name the model left out)."""
+    for line in body.split("\n"):
+        if not line.strip():
+            continue
+        m = FLAT_TOOL_RE.match(line)
+        return m.group(1).strip() if m else ""
+    return ""
+
+
+def _flat_prop(key: str, props: dict) -> str | None:
+    """#qwen4exp: the schema's property name for a flat parameter key - OpenCode's camelCase and the old snake_case
+    are both accepted (`oldString`/`old_string`); None when the tool declares no such key."""
+    if not props:
+        return key
+    if key in props:
+        return key
+    parts = key.split("_")
+    camel = parts[0] + "".join(p[:1].upper() + p[1:] for p in parts[1:])
+    if camel in props:
+        return camel
+    snake = re.sub(r"(?<!^)(?=[A-Z])", "_", key).lower()
+    return snake if snake in props else None
+
+
+def parse_flat_tool_call(body: str, schema: dict | None = None, notes: list | None = None) -> ToolCall:
+    r"""#qwen4exp: `tool: NAME` + `key: value` lines and `<key>...</key>` blocks -> ToolCall, with values read as their
+    schema declares them (coerce_value: JSON decoded for a number/boolean/array/object, verbatim for a string, the text
+    itself when the tool declares none).  Raises ValueError when the body is not flat or holds no readable parameter.
+    A repeated key's later write wins; a key the tool does not declare is left out, as the XML form's unknown tag is."""
+    name = flat_tool_name(body)
+    if not name:
+        raise ValueError("not a flat tool call: " + body[:80])
+    props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    args: dict = {}
+    lines = body.split("\n")
+    i = 0
+    while i < len(lines) and not lines[i].strip():
+        i += 1
+    if i >= len(lines) or not FLAT_TOOL_RE.match(lines[i]):
+        raise ValueError("not a flat tool call: " + body[:80])
+    i += 1
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            i += 1
+            continue
+        m = FLAT_BLOCK_RE.match(line)
+        if m:
+            key, i = m.group(1), i + 1
+            value, closed = [], False
+            while i < len(lines):
+                if lines[i].strip() == "</%s>" % key:
+                    i, closed = i + 1, True
+                    break
+                value.append(lines[i].rstrip("\r"))
+                i += 1
+            if not closed:
+                raise ValueError("unterminated flat parameter: " + key)
+            prop = _flat_prop(key, props)
+            if prop is None:
+                continue
+            got = coerce_value("\n".join(value), declared_type(props.get(prop)), notes)
+            if got is not _SKIP:
+                args[prop] = got
+            continue
+        m = FLAT_LINE_RE.match(line)
+        if m:
+            prop = _flat_prop(m.group(1), props)
+            if prop is None:
+                i += 1
+                continue
+            got = coerce_value(m.group(2).strip(), declared_type(props.get(prop)), notes)
+            if got is not _SKIP:
+                args[prop] = got
+        i += 1
+    if not args:
+        raise ValueError("flat tool call with no readable parameter: " + body[:80])
+    return ToolCall(name=name, arguments=args)
+
+
+def _inject_qwen4_flat_hint(messages: list[dict]) -> bool:
+    r"""#qwen4exp: append a flat tool-call format hint to the system message so OpenCode sessions
     never fail on malformed first-turn <tool_call> tags.  Gated strictly by arch == 'qwen4exp' in ChatTemplate.render().
-    Skips injection if already present to avoid duplicates."""
-    HINT = ("You are an AI assistant that uses XML <tool_call> blocks to invoke functions.\n"
-            "Write each call exactly like this (no bare &lt;function&gt; without a name, no nested &lt;parameter&gt; tags):\n"
-            "<tool_call>\n<function=read>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>\n\n"
-            "Examples of correct calls:\n"
-            "- read:   <tool_call>\n<function=read>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>\n"
-            "- grep:   <tool_call>\n<function=grep>\n<parameter=pattern>\nhello\n</parameter>\n<parameter=path>\n.\n</parameter>\n</function>\n</tool_call>\n"
-            "- glob:   <tool_call>\n<function=glob>\n<parameter=path>\nsrc/\n<parameter=pattern>\n*.py\n</parameter>\n</function>\n</tool_call>\n"
-            "- edit:   <tool_call>\n<function=edit>\n<parameter=path>\nfile.py\n<parameter=old_string>\nfoo\n</parameter>\n<parameter=new_string>\nbar\n</parameter>\n</function>\n</tool_call>\n"
-            "- write:  <tool_call>\n<function=write>\n<parameter=path>\nnew.txt\n<parameter=content>\ntext\n</parameter>\n</function>\n</tool_call>\n"
-            "- shell:  <tool_call>\n<function=shell>\n<parameter=command>\necho hi\n</parameter>\n</function>\n</tool_call>\n"
-            "- execute:<tool_call>\n<function=execute>\n<parameter=code>\nprint(1)\n</parameter>\n</function>\n</tool_call>\n"
-            "- question:<tool_call>\n<function=question>\n<parameter=question>\nWhat is 2+2?\n</parameter>\n</function>\n</tool_call>\n"
-            "- skill:  <tool_call>\n<function=skill>\n<parameter=id>\nmy-skill\n</parameter>\n</function>\n</tool_call>\n"
-            "- subagent:<tool_call>\n<function=subagent>\n<parameter=prompt>\nexplore the codebase\n</parameter>\n</function>\n</tool_call>\n"
-            "- webfetch:<tool_call>\n<function=webfetch>\n<parameter=url>\nhttps://example.com\n</parameter>\n</function>\n</tool_call>\n"
-            "- websearch:<tool_call>\n<function=websearch>\n<parameter=query>\nlatest news\n</parameter>\n</function>\n</tool_call>\n\n"
-            "FORBIDDEN:\n- A bare &lt;function&gt; with no name (e.g. &lt;function&gt;\n) is invalid.\n"
-            "- A nested &lt;parameter&gt;&lt;parameter=...&gt; tag is invalid.\n")
+    Skips injection if already present to avoid duplicates.  Falls back to the legacy XML path for non-qwen4exp models."""
+    HINT = ("You are an AI assistant that uses flat tool-call format inside <tool_call> tags.\n"
+            "Write each call exactly like this (no <function=> or <parameter=...> tags):\n"
+            "<tool_call>\ntool: read\nfilePath: file.txt\n</tool_call>\n\n"
+            "For multi-line values (code, text payloads), use block tags:\n"
+            "<tool_call>\ntool: write\nfilePath: new.txt\n<content>\nline one\nline two\n</content>\n</tool_call>\n\n"
+            "Rules: (first line: tool: NAME; then key: value lines; use <key>...</key> for multi-line strings)\n"
+            "Examples:\n"
+            "- read:   <tool_call>\ntool: read\nfilePath: src/app.py\noffset: 10\nlimit: 40\n</tool_call>\n"
+            "- grep:   <tool_call>\ntool: grep\npattern: hello\npath: .\nfiles: [\"*.py\"]\n</tool_call>\n"
+            "- glob:   <tool_call>\ntool: glob\npath: src/\npattern: \"*.py\"\n</tool_call>\n"
+            "- edit:   <tool_call>\ntool: edit\nfilePath: file.py\n<oldString>\nfoo\n</oldString>\n<newString>\nbar\n</newString>\n</tool_call>\n"
+            "- write:  <tool_call>\ntool: write\nfilePath: new.txt\n<content>\ntext here\nmore text\n</content>\n</tool_call>\n"
+            "- shell:  <tool_call>\ntool: shell\ncmd: echo hi\n</tool_call>\n"
+            "- execute:<tool_call>\ntool: execute\ncode: print(1)\n</code>\n</tool_call>\n"
+            "- question:<tool_call>\ntool: question\nquestion: What is 2+2?\n</tool_call>\n"
+            "- skill:  <tool_call>\ntool: skill\nid: my-skill\n</tool_call>\n"
+            "- subagent:<tool_call>\ntool: subagent\nprompt: explore the codebase\n</tool_call>\n"
+            "- webfetch:<tool_call>\ntool: webfetch\nurl: https://example.com\n</tool_call>\n"
+            "- websearch:<tool_call>\ntool: websearch\nquery: latest news\n</tool_call>\n")
 
     # Find the first system message and append the hint if tools are present
     for i, m in enumerate(messages):
@@ -3971,14 +4084,14 @@ def _inject_qwen4_xml_hint(messages: list[dict]) -> bool:
         if isinstance(content, list):
             # /v1/responses instructions given as parts: check the text parts for the marker, then add the hint as a
             # leading text part instead of stringifying the list into the prompt.
-            if any(isinstance(p, dict) and p.get("type") == "text" and "XML <tool_call> blocks" in str(p.get("text", ""))
+            if any(isinstance(p, dict) and p.get("type") == "text" and ("flat tool-call format" in str(p.get("text", "")) or "XML " in str(p.get("text", "")))
                    for p in content):
                 return True  # already done
             content.insert(0, {"type": "text", "text": HINT})
             return True
         content = str(content or "")
         # Skip if already injected: the marker lives in HINT itself, so a second pass never duplicates it
-        if "XML <tool_call> blocks" in content:
+        if "flat tool-call format" in content or "XML " in content:
             return True  # already done
         m["content"] = f"\n\n{HINT}" + ("\n\n" + content.lstrip() if content else f"\n\n{HINT}")
         return True

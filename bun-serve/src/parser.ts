@@ -45,7 +45,7 @@ function _hold(text: string): string {
   let best = "";
   for (let len = 1; len <= Math.min(16, text.length); len++) {
     const suffix = text.slice(-len);
-    if (KNOWN_TAGS.some(tag => tag.startsWith(suffix))) {
+    if (KNOWN_TAGS.some((tag) => tag.startsWith(suffix) && tag.length > suffix.length)) {
       best = suffix;
     } else {
       break;
@@ -59,8 +59,7 @@ function _isQuotedThinkEnd(text: string, closeIdx: number): boolean {
   // - preceded by quote/backtick characters, OR
   // - followed immediately by non-newline content
   const before = text.slice(0, closeIdx);
-  const after = text.slice(closeIdx + 8); // skip past `
-</think>`
+  const after = text.slice(closeIdx + 8); // skip past closing tag
   // Check if preceded by quotes/backticks
   const lastQuote = before.search(/[`"'\\]]$/);
   if (lastQuote >= 0 && lastQuote === before.length - 1) return true;
@@ -186,7 +185,7 @@ function extractToolCalls(text: string): Array<{ id: string; name: string; args:
   }
 
   // Format 4: DeepSeek DSML — <deepseek_tool_call>\n<function=NAME>\n<parameter=PARAM>VALUE</parameter>\n</function>\n</deepseek_tool_call>
-  const dsmlRe = /<deepseek_tool_call>\s*<function=(\w+)>\s*<parameter=(\w+)>(.*?)<\/parameter>\s*</function>\s*<\/deepseek_tool_call>/gs;
+  const dsmlRe = /<deepseek_tool_call>\s*<function=(\w+) >\s*<parameter=(\w+)(.*?)<\/parameter>\s*<\/function>\s*<\/deepseek_tool_call>/gs;
   let dsmlMatch: RegExpExecArray | null;
   dsmlRe.lastIndex = 0;
   while ((dsmlMatch = dsmlRe.exec(text)) !== null) {
@@ -289,6 +288,29 @@ export class OutputParser {
     this._lastFullText = combined;
     const hasThinkOpen = combined.includes("<think>");
     const hasThinkClose = combined.includes("</think>");
+    // Started mid-<think>: no opening tag but close present — prefix is reasoning
+    if (this.arch === "qwen4exp" && !hasThinkOpen && hasThinkClose) {
+      const closeIdx = combined.indexOf("</think>");
+      if (closeIdx >= 0) {
+        const thinkPart = combined.slice(0, closeIdx);
+        const rest = combined.slice(closeIdx + 9);
+        this._reasoning = true;
+        this._nsReasoning += thinkPart;
+        if (this.stream && thinkPart) {
+          yield ({ type: "text_delta", item_id: "reasoning", text: thinkPart }) as ResponsesDelta;
+        }
+        const cleanRest = rest.replace(THINK_OPEN_RE, "").replace(THINK_CLOSE_RE, "");
+        if (cleanRest) {
+          this._nsContent += cleanRest;
+          if (this.stream) {
+            const ev: OpenAIChunk = { id: `evt_${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: "", choices: [{ delta: { content: cleanRest }, finish_reason: null, index: 0 }] };
+            yield ev;
+          }
+        }
+        if (remaining) this._lastFullText = remaining;
+        return;
+      }
+    }
     if (this.arch === "qwen4exp") {
       if (!hasThinkClose && hasThinkOpen) {
         const lastThinkOpen = combined.lastIndexOf("<think>");
@@ -341,6 +363,19 @@ export class OutputParser {
     // Store the held suffix for the next call
     if (remaining) {
       this._lastFullText = remaining;
+    }
+  }
+
+  *flush(): Generator<OpenAIChunk | ResponsesDelta> {
+    const leftover = this._lastFullText;
+    this._lastFullText = "";
+    if (!leftover) return;
+    const clean = leftover.replace(THINK_OPEN_RE, "").replace(THINK_CLOSE_RE, "");
+    if (!clean) return;
+    this._nsContent += clean;
+    if (this.stream) {
+      const ev: OpenAIChunk = { id: `evt_${Date.now()}`, object: "chat.completion.chunk", created: Math.floor(Date.now() / 1000), model: "", choices: [{ delta: { content: clean }, finish_reason: null, index: 0 }] };
+      yield ev;
     }
   }
 

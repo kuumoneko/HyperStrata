@@ -1,7 +1,7 @@
-"""Tests for the qwen4exp XML tool-call fixes (guards #1 and #2).
+"""Tests for the qwen4exp flat tool-call format hint and XML fallback fixes (guards #1 and #2).
 
-Guard #1 (input): _inject_qwen4_xml_hint appends an XML tool-call syntax reminder + few-shot examples to the system
-message so OpenCode sessions never fail on malformed first-turn <tool_call> tags.
+Guard #1 (input): _inject_qwen4_flat_hint appends a flat tool-call format hint + few-shot examples to the system
+message so OpenCode sessions never fail on malformed first-turn <tool_call> tags. Falls back to XML form when needed.
 
 Guard #2 (output): _normalize_bare_function_tag normalizes a malformed <tool_call> body that has a bare <function>
 tag (no name) but valid parameters, inferring the function name from the parameter names.
@@ -9,72 +9,72 @@ tag (no name) but valid parameters, inferring the function name from the paramet
 import pytest
 
 
-def test_inject_qwen4_xml_hint_adds_to_system():
+def test_inject_qwen4_flat_hint_adds_to_system():
     """#qwen4exp guard #1: the hint is appended to the first system message."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "Hello"},
     ]
-    result = _inject_qwen4_xml_hint(messages)
+    result = _inject_qwen4_flat_hint(messages)
     assert result is True  # injection happened
     # Check for a key phrase that's definitely in the HINT
-    assert "uses XML <tool_call>" in str(messages[0].get("content", ""))
+    assert "flat tool-call format" in str(messages[0].get("content", ""))
     # The original content should still be present (appended, not replaced)
     assert "helpful assistant" in str(messages[0].get("content", ""))
 
 
-def test_inject_qwen4_xml_hint_skips_if_present():
+def test_inject_qwen4_flat_hint_skips_if_present():
     """#qwen4exp guard #1: if the hint is already present, skip injection."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
-        {"role": "system", "content": "Uses XML <tool_call> blocks to invoke functions.\nOriginal text."},
+        {"role": "system", "content": "Uses flat tool-call format\nOriginal text."},
         {"role": "user", "content": "Hello"},
     ]
-    before_count = messages[0]["content"].count("XML <tool_call> blocks")
-    result = _inject_qwen4_xml_hint(messages)
-    after_count = messages[0]["content"].count("XML <tool_call> blocks")
+    before_count = messages[0]["content"].count("flat tool-call format")
+    result = _inject_qwen4_flat_hint(messages)
+    after_count = messages[0]["content"].count("flat tool-call format")
     # Should not have been injected again - returns True without modifying
     assert result is True
     assert before_count == after_count  # count unchanged
 
 
-def test_inject_qwen4_xml_hint_prepends_system_when_absent():
+def test_inject_qwen4_flat_hint_prepends_system_when_absent():
     """#qwen4exp guard #1: /v1/responses and /v1/messages without instructions/system get a system message carrying
     the hint, so the guard covers every endpoint."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
         {"role": "user", "content": "Hello"},
     ]
-    result = _inject_qwen4_xml_hint(messages)
+    result = _inject_qwen4_flat_hint(messages)
     assert result is True
     assert messages[0]["role"] == "system"
-    assert "uses XML <tool_call> blocks" in str(messages[0]["content"])
+    assert "flat tool-call format" in str(messages[0]["content"])
     # The original user message is untouched and still second
     assert messages[1]["role"] == "user" and messages[1]["content"] == "Hello"
 
 
-def test_inject_qwen4_xml_hint_list_content_instructions():
+def test_inject_qwen4_flat_hint_list_content_instructions():
     """#qwen4exp guard #1: /v1/responses instructions given as content parts stay a list - the hint joins as a
     leading text part, never stringifying the repr into the prompt."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
         {"role": "system", "content": [{"type": "text", "text": "You are an assistant."}]},
         {"role": "user", "content": "Hello"},
     ]
-    result = _inject_qwen4_xml_hint(messages)
+    result = _inject_qwen4_flat_hint(messages)
     assert result is True
     content = messages[0]["content"]
     assert isinstance(content, list)                      # still parts, not a stringified repr
-    assert "uses XML <tool_call> blocks" in content[0]["text"]  # hint is the leading text part
+    assert "flat tool-call format" in content[0]["text"]  # hint is the leading text part
     assert "You are an assistant." in content[1]["text"]  # original part kept after it
     # Idempotent: a second pass sees the marker in the text parts and skips
-    _inject_qwen4_xml_hint(messages)
-    assert sum(1 for p in content if isinstance(p, dict) and "uses XML <tool_call> blocks" in p.get("text", "")) == 1
+    _inject_qwen4_flat_hint(messages)
+    assert sum(1 for p in content if isinstance(p, dict) and "flat tool-call format" in p.get("text", "")) == 1
 
 
 def test_normalize_bare_function_tag_infer_from_pattern_param():
@@ -193,23 +193,23 @@ def test_normalize_bare_function_tag_infer_from_query_param():
     assert "function=websearch>" in str(result)
 
 
-def test_inject_qwen4_xml_hint_appends_before_existing_content():
+def test_inject_qwen4_flat_hint_appends_before_existing_content():
     """#qwen4exp guard #1: hint is appended at the front of the system message content."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
         {"role": "system", "content": "Original system prompt."},
     ]
-    _inject_qwen4_xml_hint(messages)
+    _inject_qwen4_flat_hint(messages)
     # The hint should be present and the original text should follow
     content = str(messages[0].get("content", ""))
-    assert "uses XML <tool_call>" in content
+    assert "flat tool-call format" in content
     assert "Original system prompt." in content
 
 
-def test_inject_qwen4_xml_hint_multiple_system_messages():
+def test_inject_qwen4_flat_hint_multiple_system_messages():
     """#qwen4exp guard #1: only modifies the first system message."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     # Multiple system messages (unusual but possible)
     messages = [
@@ -219,24 +219,24 @@ def test_inject_qwen4_xml_hint_multiple_system_messages():
         {"role": "system", "content": "Second system."},
         {"role": "user", "content": "Hello"},
     ]
-    _inject_qwen4_xml_hint(messages)
+    _inject_qwen4_flat_hint(messages)
     # Check first system got the hint
-    assert "uses XML <tool_call>" in str(messages[0].get("content", ""))
+    assert "flat tool-call format" in str(messages[0].get("content", ""))
     # Check second system did NOT get it
-    assert "uses XML <tool_call>" not in str(messages[1].get("content", ""))
+    assert "flat tool-call format" not in str(messages[1].get("content", ""))
 
 
-def test_inject_qwen4_xml_hint_empty_system_message():
+def test_inject_qwen4_flat_hint_empty_system_message():
     """#qwen4exp guard #1: works with empty system message content."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
         {"role": "system", "content": ""},
         {"role": "user", "content": "Hello"},
     ]
-    result = _inject_qwen4_xml_hint(messages)
+    result = _inject_qwen4_flat_hint(messages)
     assert result is True  # injection happened even with empty content
-    assert "uses XML <tool_call>" in str(messages[0].get("content", ""))
+    assert "flat tool-call format" in str(messages[0].get("content", ""))
 
 
 def test_normalize_bare_function_tag_preserves_structure():
@@ -300,9 +300,9 @@ def test_hy4_output_parser_accepts_arch_param():
         assert False  # This means the test failed
 
 
-def test_inject_qwen4_xml_hint_preserves_non_system_messages():
+def test_inject_qwen4_flat_hint_preserves_non_system_messages():
     """#qwen4exp guard #1: non-system messages are left unchanged."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     messages = [
         {"role": "system", "content": "Original."},
@@ -311,17 +311,17 @@ def test_inject_qwen4_xml_hint_preserves_non_system_messages():
         {"role": "user", "content": "Another question."},
     ]
     before_user = messages[1]["content"]
-    _inject_qwen4_xml_hint(messages)
+    _inject_qwen4_flat_hint(messages)
     # User message should be unchanged
     assert messages[1]["content"] == before_user
     # And so on for all other roles
-    assert "uses XML <tool_call>" not in str(messages[2].get("content", ""))
-    assert "uses XML <tool_call>" not in str(messages[3].get("content", ""))
+    assert "flat tool-call format" not in str(messages[2].get("content", ""))
+    assert "flat tool-call format" not in str(messages[3].get("content", ""))
 
 
-def test_inject_qwen4_xml_hint_content_is_stringified():
+def test_inject_qwen4_flat_hint_content_is_stringified():
     """#qwen4exp guard #1: content is stringified if not already a string."""
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     # Edge case: system message with list-type content (OpenAI format)
     # The function does: str(m.get("content", ""))
@@ -378,7 +378,7 @@ def test_hy4_output_parser_stores_arch_attribute():
 def test_responses_instructions_get_xml_hint():
     """#qwen4exp guard #1: the /v1/responses path (instructions -> system message) gets the same hint."""
     from serve.responses import input_messages
-    from serve.frontend import _inject_qwen4_xml_hint
+    from serve.frontend import _inject_qwen4_flat_hint
 
     req = {
         "instructions": "You are a coding agent.",
@@ -386,8 +386,8 @@ def test_responses_instructions_get_xml_hint():
     }
     messages = input_messages(req)
     assert messages[0]["role"] == "system"          # instructions became the system message
-    _inject_qwen4_xml_hint(messages)               # what encode_prompt() does for this endpoint
-    assert "uses XML <tool_call> blocks" in str(messages[0]["content"])
+    _inject_qwen4_flat_hint(messages)               # what encode_prompt() does for this endpoint
+    assert "flat tool-call format" in str(messages[0]["content"])
     assert "You are a coding agent." in str(messages[0]["content"])
 
 

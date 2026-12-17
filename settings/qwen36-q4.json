@@ -1,24 +1,24 @@
 {
-  "exe": "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\build-qwen4\\Release\\strata-poly.exe",
-  "cwd": "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port",
-  "tokenizer": "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\packs\\qwen36-35b-q4\\tokenizer",
+  "exe": "F:\\Hyper Strata\\bin\\strata-poly.exe",
+  "cwd": "F:\\Hyper Strata",
+  "tokenizer": "F:\\Hyper Strata\\packs\\qwen36-35b-q4\\tokenizer",
   "model_name": "Qwen3.6-35B-A3B-UD-IQ4_XS",
   "display_name": "Qwen3.6-35B-A3B UD-IQ4_XS",
   "arch": "qwen35moe",
-  "log": "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\logs\\qwen36-q4.log",
+  "log": "F:\\Hyper Strata\\logs\\qwen36-q4.log",
   "port": 8080,
   "args": [
     "--model", "E:\\models\\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
     "--max-context", "131072",
     "--threads", "16",
-    "--vram-reserve-mib", "512",
+    "--vram-reserve-mib", "256",
     "--prompt-batch", "2048",
     "--window", "8",
-    "--expert-profile", "E:\\coding\\kuumoneko\\HyperStrata-qwen4-port\\packs\\qwen36-35b-q4\\expert-profile-q4.txt",
-    "--tail-skip", "0",
+    "--expert-profile", "F:\\Hyper Strata\\packs\\qwen36-35b-q4\\expert-profile-q4.txt",
+    "--tail-skip", "6",
     "--kv", "q4_0",
     "--expert-swaps", "0",
-    "--cache-bias", "0.03"
+    "--cache-bias", "0.3"
   ],
   "env": {
     "STRATA_DEFER_RANK": "0",

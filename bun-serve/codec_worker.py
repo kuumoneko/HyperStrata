@@ -25,6 +25,8 @@ _shutdown = False
 _tok = None
 _tpl = None
 _arch = None
+_EOS_IDS: set[int] | None = None  # lazily built from tokenizer on first decode
+_EOS_STRINGS = ("<|im_end|>", "<|endoftext|>")
 
 
 def _signal_handler(_sig, _frame):
@@ -60,12 +62,32 @@ def _rpc_encode(params):
         return {"error": str(exc)}
 
 
+def _build_eos_ids():
+    """Lazily build a set of EOS token IDs from the current tokenizer."""
+    global _EOS_IDS
+    if _EOS_IDS is not None:
+        return
+    _EOS_IDS = set()
+    for s in _EOS_STRINGS:
+        enc = _tok.encode(s, parse_special=True)
+        if len(enc) == 1:
+            _EOS_IDS.add(enc[0])
+
+
 def _rpc_decode(params):
     ids = params.get("ids")
     if not isinstance(ids, (list, tuple)):
         return {"error": "ids must be an array"}
     try:
-        text = _tok.decode(list(ids))
+        _build_eos_ids()
+        # Filter out EOS / end-of-sequence token IDs before decoding
+        filtered_ids = [t for t in ids if t not in _EOS_IDS]
+        if not filtered_ids:
+            return {"text": ""}
+        text = _tok.decode(filtered_ids)
+        # Also strip any residual EOS string fragments from decoded output
+        for es in _EOS_STRINGS:
+            text = text.replace(es, "")
         return {"text": text}
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}

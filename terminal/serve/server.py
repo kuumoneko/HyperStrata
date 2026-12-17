@@ -329,7 +329,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             InklingOutputParser, INK_END, INK_MSG, INK_TEXT_OPEN, inkling_forced_call,
                             parser_for_template, anthropic_to_messages, anthropic_tools, _filter_empty_turns, _text_of,
                             forced_call, gemma_model_turn, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, _inject_qwen4_xml_hint, _normalize_bare_function_tag)
+                            tool_choice_of, unmark_think_literals, _inject_qwen4_flat_hint, _normalize_bare_function_tag)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -6784,9 +6784,9 @@ class Service:
                 return list(hit[0])
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                             keep_tool_wrap=not self.qwen4)
-        # #qwen4exp: inject XML tool-call syntax hint for qwen4exp models with tools (input guard)
+        # #qwen4exp: inject flat tool-call format hint for qwen4exp models with tools (input guard)
         if self.model_arch == "qwen4exp" and len(marked_tools or []):
-            _inject_qwen4_xml_hint(marked)
+            _inject_qwen4_flat_hint(marked)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
