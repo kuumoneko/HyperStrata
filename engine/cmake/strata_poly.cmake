@@ -9,6 +9,19 @@
 # adapter that needs them), from a llama.cpp checkout given as -DSTRATA_GGML_DIR: an override kept for two releases.
 
 macro(strata_poly)
+
+# Poly-owned 8-token AVX2 / AVX-VNNI IQ CPU expert dot kernels (STRATA_POLY_CPU_IQ8=1, opt-in).
+# Placed here so both `strata-poly` (CUDA build) and the test target can link it in any config.
+if(STRATA_CPU_X86)
+  add_library(strata_poly_cpu_iq8 STATIC src/poly/cpu_iq_avx2_8row.cpp src/poly/cpu_iq_avxvnni_8row.cpp)
+  target_include_directories(strata_poly_cpu_iq8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_compile_definitions(strata_poly_cpu_iq8 PUBLIC STRATA_POLY_HAVE_CPU_IQ8=1 STRATA_POLY_HAVE_CPU_IQ8_VNNI=1)
+  set_source_files_properties(src/poly/cpu_iq_avx2_8row.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX2>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-mavx2;-mfma;-mf16c>")
+  set_source_files_properties(src/poly/cpu_iq_avxvnni_8row.cpp PROPERTIES COMPILE_OPTIONS "$<$<CXX_COMPILER_ID:MSVC>:/arch:AVX2>;$<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-mavx2;-mfma;-mf16c;-mavxvnni>")
+elseif(NOT STRATA_CPU_X86)
+  add_library(strata_poly_cpu_iq8 INTERFACE)
+endif()
+
 if(STRATA_BUILD_POLY)
   # Clang turns ggml-cpu's i-quant grid lookups (_mm256_set_epi32 of eight table loads, IQ2_*/IQ3_*) into
   # vpgatherdd, which Intel's Gather Data Sampling microcode mitigation (2023) made slow on Skylake to Tiger Lake.
@@ -109,13 +122,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
     target_compile_definitions(strata_poly_mmq PRIVATE STRATA_POLY_X2=1)
   endif()
 
+  # Poly-owned 8-token AVX2 / AVX-VNNI IQ CPU expert dot kernels (STRATA_POLY_CPU_IQ8=1, opt-in).
+  if(TARGET strata_poly_cpu_iq8)
+    target_link_libraries(strata_poly_mmq PUBLIC strata_poly_cpu_iq8)
+  endif()
+
   if(STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma)
     target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
     target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
   endif()
 
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/qwen35.cpp
-                            src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu
+                            src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/prefill_q8_gemm.cu
                             src/poly/situ_absent.cpp src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
@@ -123,4 +141,41 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
                                            CUDA::cuda_driver
                                            Threads::Threads)
 endif()
+
+# Poly CPU IQ8 test: runs after strata_quant is guaranteed to exist (end of strata_poly macro).
+if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS AND TARGET strata_quant AND TARGET strata_poly_cpu_iq8 AND STRATA_CPU_X86)
+  add_executable(poly_cpu_iq8_test src/poly/cpu_iq8_test.cpp src/poly/cpu_experts.cpp)
+  target_include_directories(poly_cpu_iq8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(poly_cpu_iq8_test PRIVATE strata_poly_cpu_iq8 strata_quant Threads::Threads)
+  add_test(NAME poly_cpu_iq8_test COMMAND poly_cpu_iq8_test)
+  set_tests_properties(poly_cpu_iq8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
+# PLE warmer test: host-only unit test for PleWarmer lifecycle (mapping, touched-page accounting, chunked drop).
+if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS)
+  add_executable(poly_ple_warmer_test src/poly/ple_warmer_test.cpp)
+  target_include_directories(poly_ple_warmer_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_ple_warmer_test PRIVATE Threads::Threads)
+  if(WIN32)
+    target_link_libraries(poly_ple_warmer_test PRIVATE psapi)
+  endif()
+  add_test(NAME poly_ple_warmer_test COMMAND poly_ple_warmer_test)
+endif()
+
+# Qwen4 grouped-residual up/down mean TC test: host-only + fused kernel tests (qwen4.cu).
+if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(poly_qwen4_test src/poly/qwen4_test.cu src/poly/qwen4.cu src/poly/kernels.cu)
+  target_include_directories(poly_qwen4_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_qwen4_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
+  add_test(NAME poly_qwen4_test COMMAND poly_qwen4_test)
+  set_tests_properties(poly_qwen4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
+message(STATUS "strata_poly(): done")
 endmacro()
