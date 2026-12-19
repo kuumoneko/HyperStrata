@@ -548,6 +548,12 @@ protected:
     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
     virtual void on_keep_replay(bool active) { (void) active; }
     virtual void on_reset() {}
+    /// Optional architecture hook called from load() right after output_ is set up and before scratch/expert-cache sizing.
+    /// Returns true if an opt-in LM head was created; false otherwise (default: does nothing).
+    virtual bool prepare_lm_head() { return false; }
+    /// Architecture override: given device logits of `rows` rows (each n_vocab_ floats), try the bit-plane LM head.
+    /// Fills out[0..rows-1] with argmax picks. Returns true on success, false when the head is unavailable.
+    virtual bool try_bitplane_picks(const float* h, int rows, Likeliest* out) { return false; }
     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
     virtual bool has_output_norm() const { return true; }
     /// Width in floats of one row stored in hn_ for the draft block (n_embd_ by default; hc * n_embd_ for Qwen4).

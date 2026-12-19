@@ -138,7 +138,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
 
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/qwen35.cpp
                             src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu $<TARGET_OBJECTS:prefill_q8_gemm_obj>
-                            src/poly/situ_absent.cpp src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+                            src/poly/situ_absent.cpp src/poly/spill.cpp src/poly/qwen4_lm_head_sm120.cu src/core/conversation_memory.cpp src/core/conversation_file.cpp)
   target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                                             ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
                                             CUDA::cuda_driver Threads::Threads)
@@ -197,6 +197,18 @@ if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   target_link_libraries(poly_qwen4_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
   add_test(NAME poly_qwen4_test COMMAND poly_qwen4_test)
   set_tests_properties(poly_qwen4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
+# Qwen4 LM head sm120 bit-plane test: 0-ULP argmax parity + CUDA Graph replay.
+if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+  add_executable(poly_qwen4_lm_head_sm120_test src/poly/qwen4_lm_head_sm120_test.cu src/poly/qwen4_lm_head_sm120.cu src/poly/kernels.cu)
+  target_include_directories(poly_qwen4_lm_head_sm120_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_qwen4_lm_head_sm120_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
+  add_test(NAME poly_qwen4_lm_head_sm120_test COMMAND poly_qwen4_lm_head_sm120_test)
+  set_tests_properties(poly_qwen4_lm_head_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
 message(STATUS "strata_poly(): done")

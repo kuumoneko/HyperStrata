@@ -24,6 +24,11 @@ namespace strata::poly {
 class Qwen4 final : public Engine {
 public:
     ~Qwen4() override;
+    // -- bit-plane LM head (STRATA_POLY_LM_HEAD_SM120)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    bool prepare_lm_head() override;
+    bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
+#endif
     size_t card_row_bytes() const override;
     void save_card_rows(int64_t first, int64_t n, uint8_t* dst) override;
     void load_card_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) override;
@@ -282,6 +287,8 @@ private:
 
     // Device scratch
     float *gr_xn_ = nullptr, *gr_lo_inj_ = nullptr, *gr_lo_ = nullptr, *gr_gate_ = nullptr;
+    // -- bit-plane LM head (STRATA_POLY_LM_HEAD_SM120)
+    void* lm_head_sm120_ = nullptr;   ///< Q4BitplaneHead* (opaque to avoid header include in .hpp)
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
     unsigned* gr_q8_cnt_ = nullptr;
     void* gr_lo_q8_ = nullptr;

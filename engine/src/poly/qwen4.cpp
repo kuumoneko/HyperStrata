@@ -2,6 +2,10 @@
 // Reference: llama.cpp src/models/qwen4exp.cpp and src/llama-memory-hybrid-idx.cpp.
 #include "qwen4.hpp"
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "qwen4_lm_head_sm120.hpp"
+#endif
+
 #include "strata/poly/cold_budget.hpp"
 
 #include "fattn.hpp"
@@ -70,6 +74,12 @@ void Qwen4::begin_pass() {
 
 Qwen4::~Qwen4() {
     stop_ple_warmer();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (lm_head_sm120_) {
+        q4_lm_head_sm120_destroy((Q4BitplaneHead*) lm_head_sm120_);
+        lm_head_sm120_ = nullptr;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
     if (prev_b6_rows_ >= 0) kernels::native_mmvq_set_b6_rows(prev_b6_rows_);
 #endif
@@ -86,6 +96,53 @@ Qwen4::~Qwen4() {
     }
     if (kv_store_ev_) cudaEventDestroy((cudaEvent_t) kv_store_ev_);
     if (kv_stream_) cudaStreamDestroy(cs(kv_stream_));
+}
+
+// -- bit-plane LM head (STRATA_POLY_LM_HEAD_SM120)
+bool Qwen4::prepare_lm_head() {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!q4_lm_head_sm120_enabled() || !output_.p || output_.scale != 1.0f) return false;
+    if (output_.n_in <= 0 || output_.n_out <= 0 || (output_.n_in & 255) != 0) return false;
+    const int t = (int) output_.type;
+    const size_t est = q4_lm_head_sm120_estimate_bytes(t, output_.n_in, output_.n_out);
+    if (est == 0) return false;
+    // Sync so all weight uploads are complete before we check VRAM and create the head.
+    cudaStreamSynchronize(cs(st_));
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    constexpr size_t kGuardBytes = size_t(512) << 20;
+    if (free_b < est + kGuardBytes) {
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: STRATA_POLY_LM_HEAD_SM120=1 skipped (need %.0f MiB + 512 MiB guard, %.0f MiB free)\n",
+                     est / 1048576.0, free_b / 1048576.0);
+        return false;
+    }
+    lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
+    if (lm_head_sm120_) {
+        std::fprintf(stderr,
+                     "strata-poly: qwen4: STRATA_POLY_LM_HEAD_SM120=1 active (type=%d, %dx%d, %.1f MiB bit-plane)\n",
+                     t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes((Q4BitplaneHead*) lm_head_sm120_) / 1048576.0);
+        return true;
+    }
+    return false;
+#else
+    return false;
+#endif
+}
+
+bool Qwen4::try_bitplane_picks(const float* h, int rows, Likeliest* out) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!lm_head_sm120_ || !h || !out || rows < 1 || rows > 16 || opt_.dump || output_.scale != 1.0f)
+        return false;
+    kernels::native_quantize_q8_1(h, xq_, output_.n_in, rows, st_);
+    return q4_lm_head_sm120_pick_likeliest((Q4BitplaneHead*) lm_head_sm120_, xq_, rows, out, st_);
+#else
+    (void) h; (void) rows; (void) out;
+    return false;
+#endif
 }
 
 void Qwen4::check_draft_block() {
