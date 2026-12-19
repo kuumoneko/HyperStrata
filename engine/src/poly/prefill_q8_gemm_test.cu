@@ -798,9 +798,9 @@ void test_thin_prefill(std::mt19937& rng, cudaStream_t st) {
 }
 
 // ============================================================================
-// Test (d): QSA Prompt Block-Union (ULIMIT=2048) vs per-query warp TC across
-//           FP16, Q8_0, NVFP4, including overflow > ULIMIT fallback (#1964)
+// Test (d): QSA Prompt Block-Union — guarded STRATA_POLY_MMQ: needs qwen4_kernels.hpp / qwen4_kv_nvfp4.hpp
 // ============================================================================
+#if defined(STRATA_POLY_MMQ)
 void test_qsa_prompt_union(std::mt19937& rng, cudaStream_t st) {
     constexpr int dim = 256;
     constexpr int n_head = 16;
@@ -975,10 +975,12 @@ void test_qsa_prompt_union(std::mt19937& rng, cudaStream_t st) {
     cudaFree(d_q8_u);
     std::printf("[PASS] (d) QSA Prompt Block-Union (FP16/Q8_0/NVFP4, fused gate+Q8_1, overflow fallback)\n");
 }
+#endif  // STRATA_POLY_MMQ - section (d)
 
 // ============================================================================
-// Test (e): INT8 KV Finite-Scale Guard (#1999) — write clamp & read 0-NaN guard
+// Test (e): INT8 KV Finite-Scale Guard — guarded STRATA_POLY_MMQ: needs qwen4_kernels.hpp / qwen4_kv_nvfp4.hpp
 // ============================================================================
+#if defined(STRATA_POLY_MMQ)
 void test_kv_q8_finite_scale_guard(std::mt19937& rng, cudaStream_t st) {
     constexpr int n_head = 16, n_kv = 2, dim = 256, width = n_kv * dim;
     constexpr int kv_rows = 32;
@@ -1133,6 +1135,7 @@ void test_kv_q8_finite_scale_guard(std::mt19937& rng, cudaStream_t st) {
     cudaFree(d_cnt);
     std::printf("[PASS] (e) INT8 KV Finite-Scale Guard (#1999: outlier clamp + corrupt inf/NaN read 0-NaN)\n");
 }
+#endif  // STRATA_POLY_MMQ - section (e)
 
 // Optional microbenchmark mode (--bench) for tuning 128x128 vs 64x64 vs i8m_kernel on RTX 4090 D.
 void run_microbench(std::mt19937& rng, cudaStream_t st) {
@@ -1366,8 +1369,10 @@ int main(int argc, char** argv) {
     test_inplace_q8_planes_repack(rng, st);
     test_q8_planes_mmvq_decode(rng, st);
     test_thin_prefill(rng, st);
+#if defined(STRATA_POLY_MMQ)
     test_qsa_prompt_union(rng, st);
     test_kv_q8_finite_scale_guard(rng, st);
+#endif
     if (do_bench) run_microbench(rng, st);
 
     ck(cudaStreamDestroy(st), "destroy stream");

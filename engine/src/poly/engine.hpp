@@ -105,6 +105,7 @@ struct Options {
                                   ///< to the file cache, which gives them to whatever needs the memory, and come back
                                   ///< from it or the disk when a token routes to them.  -1: all of them; below
                                   ///< that, all of them when they fit in the RAM that is free, else a budget
+    int64_t conversation_cache_mib = 0;   ///< reserved host RAM for --conversation-cache-mib (for load-time RAM admission)
     bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
                                   ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
@@ -249,6 +250,7 @@ int most_likely(const float* logits, int n);
 
 class Mmq;
 class ExpertCard;
+class DenseTc;
 
 /// A piece of Engine's pinned mirror of the experts outside VRAM: the process's own memory pinned by
 /// cudaHostRegister(), or cudaMallocHost()'s.
@@ -521,7 +523,12 @@ public:
     void copy_seq(int from, int to);
 
 protected:
-    // ---- what an architecture supplies ----
+    /// Reserved host RAM budget for parked conversations in bytes (from Options::conversation_cache_mib).
+    size_t conversation_cache_ram_bytes() const;
+    /// Optional architecture hook called by shrink_host_ram() to stop background mmap warmers and
+    /// release architecture-owned mapped host pages (e.g. Qwen4's mmap'd PLE table).
+    virtual size_t shrink_arch_host_ram(size_t target_bytes) { (void) target_bytes; return 0; }
+
     /// The model's shape from its metadata: load_shape() for what every architecture has, then its own.
     virtual void load_geometry() = 0;
     /// A layer's weights, to VRAM (upload()) or as places in the mapped file (load_moe()).  load() runs the layers
@@ -1030,8 +1037,9 @@ protected:
     std::shared_ptr<Workers> workers_;   ///< on several cards, one for all of them: they take turns
     std::unique_ptr<Aside> aside_;       ///< hands the card a call's cached experts while the workers do the CPU's
     std::unique_ptr<Aside> defer_aside_; ///< runs deferred CPU experts asynchronously while the card advances to next layer
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     std::unique_ptr<ExpertCard> ecard_;  ///< --expert-gpu's card, or null
+    std::unique_ptr<DenseTc> dense_tc_;  ///< Tensor Core dense prefill GEMM dispatcher
 #endif
     int node_ = -1;
     // A layer split (open()).  The layers of the model are [lo_, hi_) here, and the engine of the next card has

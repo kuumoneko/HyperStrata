@@ -132,9 +132,31 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
     target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
   endif()
 
+  # prefill_q8_gemm and dense_tc: OBJECT library so strata-poly and the test can both link them (no duplicate symbols).
+  add_library(prefill_q8_gemm_obj OBJECT src/poly/prefill_q8_gemm.cu src/poly/dense_tc.cu)
+  target_include_directories(prefill_q8_gemm_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/qwen35.cpp
-                            src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu src/poly/prefill_q8_gemm.cu
+                            src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu $<TARGET_OBJECTS:prefill_q8_gemm_obj>
                             src/poly/situ_absent.cpp src/poly/spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+  target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
+                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
+                                            CUDA::cuda_driver Threads::Threads)
+
+  # prefill_q8_gemm_test: tests the Q8_0 INT8 Tensor Core GEMM library and DenseTc dispatcher.
+  # Sections (d) QSA and (e) INT8 KV guard/defer: they need llama.cpp's MMQ kernels (qwen4_kernels.hpp, qwen4_kv_nvfp4.hpp)
+  # which are only available when STRATA_POLY_MMQ is enabled. The core W8A8 TC GEMM (sections a-c) works standalone.
+  if(STRATA_BUILD_TESTS AND TARGET prefill_q8_gemm_obj AND TARGET strata_kernels AND TARGET ${_strata_gpu_blas_target})
+    add_executable(prefill_q8_gemm_test src/poly/prefill_q8_gemm_test.cu $<TARGET_OBJECTS:prefill_q8_gemm_obj> src/poly/kernels.cu)
+    target_include_directories(prefill_q8_gemm_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    find_package(Threads REQUIRED)
+    target_link_libraries(prefill_q8_gemm_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
+    add_test(NAME prefill_q8_gemm_test COMMAND prefill_q8_gemm_test)
+    set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
+
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}

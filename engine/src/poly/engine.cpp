@@ -16,6 +16,9 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/poly/vram_budget.hpp"
 #include "strata/poly/vmm_rollback.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "dense_tc.hpp"
+#endif
 #if defined(STRATA_GPU_METAL)
 #include "strata/core/conversation_memory.hpp"
 #include "strata/gpu/metal.hpp"
@@ -940,6 +943,9 @@ Engine::Engine() = default;
 
 Engine::~Engine() {
     next_.reset();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    dense_tc_.reset();
+#endif
     OnCard here(device_, split_);
     map_quit_.store(true);
     if (mapper_.joinable()) mapper_.join();
@@ -2618,6 +2624,9 @@ const Shards& Engine::home(const TensorInfo& t) const {
 Dev Engine::upload(const TensorInfo* t, const std::string& name, int64_t n_in, int64_t n_out, Want want,
                    float (*fix)(float)) {
     Dev d = upload_as(t, name, n_in, n_out, want, fix);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_tc_) dense_tc_->note(d.type, (int) n_in, (int) n_out);
+#endif
     d.scale = global_scale(*t);
     if (dense_ && d.type != kTypeF32 && d.type != kTypeBF16) mats_.push_back(d);   // (the second pass's)
     return d;
@@ -4142,6 +4151,9 @@ void Engine::load(const Options& o) {
     // allocation each (kv_alloc()) and the expert cache still gives VRAM to other programs and takes it back
     // (mind_vram()): refilled in one allocation instead, it only ever got smaller.
     ck(cudaGetDevice(&device_), "cudaGetDevice");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (DenseTc::enabled()) dense_tc_ = std::make_unique<DenseTc>();
+#endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     {
         cudaDeviceProp prop{};
@@ -4237,6 +4249,9 @@ void Engine::load(const Options& o) {
     block_guess_ = ((bg && std::atoi(bg) == 1 && !draft_ && opt_.draft && block_mask() >= 0 && !split_) || own_blocks()) &&
                    opt_.window > 1;
     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (dense_tc_) dense_tc_->reserve(opt_.prompt_batch);
+#endif
     alloc();
     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
     fill_expert_cache();
@@ -5460,6 +5475,12 @@ void Engine::note_host_ram_ok() {
     if (next_) next_->note_host_ram_ok();
 }
 
+size_t Engine::conversation_cache_ram_bytes() const {
+    return opt_.conversation_cache_mib > 0
+               ? saturating_mul_sz((size_t) opt_.conversation_cache_mib, size_t(1) << 20)
+               : 0;
+}
+
 size_t Engine::shrink_host_ram() {
     size_t freed = 0;
     if (!in_read_) {
@@ -5477,6 +5498,9 @@ size_t Engine::shrink_host_ram() {
             h_res_rows_ = 0;
         }
     }
+    // Stop architecture-owned background mmap warmers and release their mapped pages
+    // (e.g. Qwen4 PLE) before evicting hot cold routed experts.
+    freed = saturating_add_sz(freed, shrink_arch_host_ram(SIZE_MAX));
     const size_t ne = (size_t) n_expert_;
     const bool locks_ready = locks_ready_.load(std::memory_order_acquire);
     if (!kept_.empty()) {
@@ -5711,6 +5735,12 @@ const void* Engine::prepare_half_x(const float* x, int64_t cols, int n, bool req
 // matrix's rows after the first's (a recurrent layer's 8,192 rows of queries, keys and values and 4,096 of its
 // output gate).  A small matrix alone leaves most of the card idle for its launch.
 void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, float* y2, int n, const void* xq) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!recording_ && dense_tc_ && w1.n_in == w2.n_in && n >= DenseTc::min_rows() && w1.scale == 1.0f && w2.scale == 1.0f) {
+        if (dense_tc_->mul_pair(blas_, w1.type, w1.p, w1.scale, w1.n_out, w2.type, w2.p, w2.scale, w2.n_out, w1.n_in, x, y1, y2, n, st_))
+            return;
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     // F32 or BF16, the few tokens' products of gemv_f32() or gemv_bf16(): a recurrent layer's alpha and beta, a
     // router and the next layer's (moe_router())
@@ -5765,6 +5795,10 @@ ExpertScales Engine::expert_scales(const Layer& L, const int32_t* ids) const {
 }
 
 void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* xq, int rows_per_x, bool xq_is_half) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    if (!recording_ && dense_tc_ && dense_tc_->supported(w.type, w.n_in, w.n_out, n) && dense_tc_->mul(blas_, w.type, w.p, w.n_in, w.n_out, x, y, n, st_))
+        return;
+#endif
     if (w.type == kTypeF32 || w.type == kTypeBF16) {
         const int per = rows_per_x ? rows_per_x : w.n_out;
         const size_t count = (size_t) w.n_in * w.n_out;
