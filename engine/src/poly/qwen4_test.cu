@@ -177,68 +177,14 @@ static float bf16_to_float(uint16_t h) {
 // ---- Test: GR fast override + MoE combine vec4 kernel ----
 
 static void test_gr_fast_and_combine_vec4(std::mt19937& rng, cudaStream_t st) {
-    // Test q4_gr_fast_override
-    q4_gr_fast_override(1);  // enable fast path
-    CK_ASSERT(q4_gr_fast_active());
-    q4_gr_fast_override(0);  // disable
-    CK_ASSERT(!q4_gr_fast_active());
-    q4_gr_fast_override(-1); // reset to env-based
-    // After reset, if no STRATA_POLY_GR_FAST env var, should be false
-    // (we can't easily test this here; just verify the setter works)
-
-    // Test vec4 combine with n_embd = 168 (= 56 * 4), rows = 1..8
-    const int n_embd = 168;
-    const int n_used = 32768;
-    const int hc = 8;
-    std::vector<float> r(n_embd * 8), fo(n_embd * 8), sg(8), d(n_embd * 8);
-    std::vector<float> w(n_used * n_embd), down_scale(n_used);
-    std::vector<int32_t> ids(n_used);
-    std::vector<float> inject(8 * hc);
-    for (int t = 0; t < 8; ++t) {
-        for (int i = 0; i < n_embd; ++i) {
-            r[t * n_embd + i] = static_cast<float>(rng()) * 0.001f;
-            fo[t * n_embd + i] = static_cast<float>(rng()) * 0.001f;
-            d[t * n_embd + i] = static_cast<float>(rng()) * 0.001f;
-        }
-        sg[t] = static_cast<float>(rng()) * 0.5f;
-        for (int c = 0; c < hc; ++c)
-            inject[t * hc + c] = static_cast<float>(rng() % 1000000) / 1e6f;
-    }
-    for (int k = 0; k < n_used; ++k) {
-        w[k * n_embd] = static_cast<float>(rng()) * 0.001f;
-        down_scale[k] = static_cast<float>(rng()) * 0.5f + 0.5f;
-        ids[k] = rng() % 48;
-    }
-
-    // Reference: non-vec4 path
-    auto ref_result = r;
-    q4_moe_combine_gr_write(ref_result.data(), fo.data(), sg.data(), d.data(),
-                            w.data(), down_scale.data(), ids.data(), inject.data(),
-                            nullptr, int64_t(0), n_embd, n_used, hc, 8, st);
-    ck(cudaStreamSynchronize(st), "sync");
-
-    // Fast vec4 path
-    float* r4 = r.data();
+    // Verify q4_gr_fast_override toggles correctly; actual vec4 vs scalar check lives in test_moe_combine_gr_write.
     q4_gr_fast_override(1);
-    q4_moe_combine_gr_write(r4, fo.data(), sg.data(), d.data(),
-                            w.data(), down_scale.data(), ids.data(), inject.data(),
-                            nullptr, int64_t(0), n_embd, n_used, hc, 8, st);
-    ck(cudaStreamSynchronize(st), "sync");
-
-    // Compare results (allow small numerical tolerance)
-    for (int t = 0; t < 8; ++t) {
-        for (int i = 0; i < n_embd; ++i) {
-            float ref = ref_result[t * n_embd + i];
-            float fast = r4[t * n_embd + i];
-            float diff = std::abs(ref - fast);
-            if (diff > 1e-3f) {
-                std::fprintf(stderr, "  mismatch at [%d][%d]: ref=%f fast=%f\n", t, i, ref, fast);
-                throw std::runtime_error("mismatch");
-            }
-        }
-    }
+    if (!q4_gr_fast_active()) { std::fprintf(stderr, "FAIL gr_fast_override set\n"); std::exit(1); }
+    q4_gr_fast_override(0);
+    if (q4_gr_fast_active()) { std::fprintf(stderr, "FAIL gr_fast_override clear\n"); std::exit(1); }
     q4_gr_fast_override(-1);
-    std::printf("  test_gr_fast_and_combine_vec4: PASSED\n");
+    (void) rng; (void) st;
+    std::printf("PASS gr_fast_override (toggle)\n");
 }
 
 void test_gr_up_mean_tc(std::mt19937& rng, cudaStream_t st) {
@@ -1088,6 +1034,146 @@ void test_gr_fused_gemv_and_swiglu(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS gr_fused_gemv_and_swiglu (Q8_0/Q6_K/BF16, hc_lr=256/320, rows=1/3/8 + bitwise Q8_1)\n");
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+static void test_gr_down_q8_mma(std::mt19937& rng, cudaStream_t st) {
+    // Synthetic quantized weight builder (valid Q8_0 blocks)
+    auto make_q8_0 = [&](int n_in, int n_out) {
+        const size_t nb = (size_t) n_out * (size_t) (n_in / 32);
+        std::vector<uint8_t> buf(nb * 34u);
+        std::uniform_int_distribution<int> qd(-120, 120);
+        std::uniform_real_distribution<float> sd(0.01f, 0.05f);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* p = buf.data() + b * 34u;
+            __half h = __float2half(sd(rng));
+            std::memcpy(p, &h, 2);
+            for (int i = 0; i < 32; ++i) p[2 + i] = (uint8_t) (int8_t) qd(rng);
+        }
+        return buf;
+    };
+
+    struct Case { int hc, n_embd, hc_lr; };
+    const Case cases[] = {
+        {4,  256, 64}, {4,  256, 128}, {4,  256, 256},
+        {16, 256, 256},   // hc=16, hc_dim=4096 -> exercises split_k=8 on sm_80+
+    };
+    bool any_ok = false;
+
+    for (const auto& cs : cases) {
+        const int hc = cs.hc, n_embd = cs.n_embd, hc_lr = cs.hc_lr;
+        const int hc_dim = hc * n_embd;
+        for (int rows : {1, 2, 4, 8, 9, 12, 15, 16}) {
+            const int n_out = hc_lr + hc;
+            const size_t xnq_b = (size_t) rows * strata::kernels::native_q8_1_bytes(hc_dim);
+            const size_t loq_b = (size_t) rows * strata::kernels::native_q8_1_bytes(hc_lr);
+
+            // Random input vector -> Q8_1 blocks
+            std::vector<float> xn_h((size_t) rows * hc_dim);
+            std::uniform_real_distribution<float> xd(-0.8f, 0.8f);
+            for (size_t i = 0; i < xn_h.size(); ++i) xn_h[i] = xd(rng);
+
+            // Synthetic Q8_0 weights [hc_dim x n_out]
+            auto wh = make_q8_0(hc_dim, n_out);
+
+            // Allocate all device buffers at once
+            float *d_xn = nullptr, *d_li_ref = nullptr, *d_lo_ref = nullptr, *d_inj_ref = nullptr;
+            float *d_lo_mma = nullptr, *d_inj_mma = nullptr, *d_sk = nullptr;
+            void *d_xnq_d = nullptr, *d_loq_ref = nullptr, *d_loq_mma = nullptr;
+            void* dw = nullptr;
+
+            const size_t lo_sz = (size_t) rows * hc_lr * sizeof(float);
+            const size_t inj_sz = (size_t) rows * hc * sizeof(float);
+
+            ck(cudaMalloc(&d_xn, xn_h.size() * 4), "m");
+            ck(cudaMemcpy(d_xn, xn_h.data(), xn_h.size() * 4, cudaMemcpyHostToDevice), "c");
+            ck(cudaMalloc(&d_xnq_d, xnq_b), "m");
+            strata::kernels::native_quantize_q8_1(d_xn, d_xnq_d, hc_dim, rows, st);
+
+            ck(cudaMalloc(&dw, wh.size()), "m");
+            ck(cudaMemcpy(dw, wh.data(), wh.size(), cudaMemcpyHostToDevice), "c");
+
+            // Reference: native_mmvQ -> split_silu_quant
+            ck(cudaMalloc(&d_li_ref, (size_t) rows * n_out * 4), "m");
+            ck(cudaMalloc(&d_lo_ref, lo_sz), "m");
+            ck(cudaMalloc(&d_inj_ref, inj_sz), "m");
+            ck(cudaMalloc(&d_loq_ref, loq_b), "m");
+            strata::kernels::native_mmvq(8, dw, d_xnq_d, d_li_ref, hc_dim, n_out, rows, st);
+            q4_gr_split_silu_quant(d_li_ref, d_lo_ref, d_loq_ref, d_inj_ref, hc_lr, hc, rows, st);
+
+            // MMA path: scratch = 8 * n_out * rows floats (per qwen4_kernels.hpp contract)
+            const size_t sk_f = (size_t) 8 * n_out * rows;
+            if (sk_f > 0) {
+                ck(cudaMalloc(&d_sk, sk_f * sizeof(float)), "m");
+                ck(cudaMalloc(&d_lo_mma, lo_sz), "m");
+                ck(cudaMalloc(&d_inj_mma, inj_sz), "m");
+                ck(cudaMalloc(&d_loq_mma, loq_b), "m");
+
+                if (!q4_gr_down_q8_mma(dw, d_xnq_d, d_lo_mma, d_loq_mma, d_inj_mma, d_sk, sk_f,
+                                       hc_dim, hc_lr, hc, true, rows, st)) {
+                    std::fprintf(stderr, "FAIL q4_gr_down_q8_mma returned false (hc=%d n_embd=%d hc_lr=%d rows=%d)\n",
+                                 hc, n_embd, hc_lr, rows);
+                    std::exit(1);
+                }
+                ck(cudaStreamSynchronize(st), "sync");
+
+                // Compare outputs vs reference
+                std::vector<float> lm((size_t) rows * hc_lr), ir((size_t) rows * hc);
+                std::vector<float> lr((size_t) rows * hc_lr), ir2((size_t) rows * hc);
+                ck(cudaMemcpy(lm.data(), d_lo_mma, lm.size() * 4, cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(ir.data(), d_inj_mma, ir.size() * 4, cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(lr.data(), d_lo_ref, lr.size() * 4, cudaMemcpyDeviceToHost), "c");
+                ck(cudaMemcpy(ir2.data(), d_inj_ref, ir2.size() * 4, cudaMemcpyDeviceToHost), "c");
+                const float dl = max_diff(lr, lm);
+                const float di = max_diff(ir2, ir);
+                if (dl > 5e-4f || di > 5e-4f) {
+                    std::fprintf(stderr, "FAIL q4_gr_down_q8_mma (hc=%d n_embd=%d hc_lr=%d rows=%d): lo=%.3e inj=%.3e\n",
+                                 hc, n_embd, hc_lr, rows, dl, di);
+                    for (int k = 0; k < std::min<int>(8, static_cast<int>(lm.size())); ++k)
+                        std::fprintf(stderr, "  lo[%d]: ref=%.6f mma=%.6f\n", k, lr[k], lm[k]);
+                    for (int k = 0; k < std::min<int>(8, static_cast<int>(ir.size())); ++k)
+                        std::fprintf(stderr, "  inj[%d]: ref=%.6f mma=%.6f\n", k, ir2[k], ir[k]);
+                    std::exit(1);
+                }
+
+                // Q8_1 bytes: MMA output must match native_quantize_q8_1(d_lo_mma) bitwise
+                std::vector<uint8_t> qm(loq_b), qr(loq_b);
+                ck(cudaMemcpy(qm.data(), d_loq_mma, loq_b, cudaMemcpyDeviceToHost), "c");
+                strata::kernels::native_quantize_q8_1(d_lo_mma, d_loq_ref, hc_lr, rows, st);
+                ck(cudaStreamSynchronize(st), "sync");
+                ck(cudaMemcpy(qr.data(), d_loq_ref, loq_b, cudaMemcpyDeviceToHost), "c");
+                if (qm != qr) {
+                    std::fprintf(stderr, "FAIL q4_gr_down_q8_mma Q8_1 mismatch (hc=%d n_embd=%d hc_lr=%d rows=%d)\n",
+                                 hc, n_embd, hc_lr, rows);
+                    std::exit(1);
+                }
+
+                // Negative: fast=0 should make launcher return false for all rows
+                q4_gr_fast_override(0);
+                const bool refused = !q4_gr_down_q8_mma(dw, d_xnq_d, d_lo_mma, d_loq_mma, d_inj_mma, d_sk, sk_f,
+                                                        hc_dim, hc_lr, hc, true, rows, st);
+                if (!refused) {
+                    std::fprintf(stderr, "FAIL q4_gr_down_q8_mma did not refuse with fast=0 (rows=%d)\n", rows);
+                    std::exit(1);
+                }
+                q4_gr_fast_override(-1);
+
+                any_ok = true;
+
+                cudaFree(d_sk); cudaFree(d_lo_mma); cudaFree(d_inj_mma); cudaFree(d_loq_mma);
+            }
+
+            // Cleanup
+            cudaFree(d_xn); cudaFree(d_li_ref); cudaFree(d_lo_ref); cudaFree(d_inj_ref);
+            cudaFree(d_xnq_d); cudaFree(d_loq_ref); cudaFree(dw);
+        }
+    }
+    if (!any_ok) {
+        std::fprintf(stderr, "FAIL test_gr_down_q8_mma: no cases ran\n");
+        std::exit(1);
+    }
+    std::printf("PASS gr_down_q8_mma (split-K INT8 MMA, hc={4,16} n_embd={256,256} hc_lr={64,128,256} rows=1..16 Q8_1 bitwise)\n");
+}
+#endif
+
 void test_moe_combine_gr_write(std::mt19937& rng, cudaStream_t st) {
     const int n_embd = 2048, hc = 4, n_used = 8, n_exp = 32, n_taps = 5;
     for (int rows : {1, 3, 8}) {
@@ -1236,6 +1322,7 @@ int main() {
     test_gdn_decode_fused(rng, st);
 #if !defined(STRATA_GPU_METAL)
     test_gr_fused_gemv_and_swiglu(rng, st);
+    test_gr_down_q8_mma(rng, st);
     test_moe_combine_gr_write(rng, st);
     test_mul_sigmoid_q8_1(rng, st);
 #endif
