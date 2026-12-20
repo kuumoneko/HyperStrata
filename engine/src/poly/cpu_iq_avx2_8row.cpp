@@ -27,7 +27,7 @@ void cpu_iq8_override(int mode) noexcept {
 
 // Valid IQ types for the 8-row kernels
 static inline bool is_iq_type(int type) noexcept {
-    return type == 11 || type == 12 || type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    return type == 11 || type == 12 || type == 13 || type == 14 || type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
 }
 
 bool cpu_iq8_supported(int type) noexcept {

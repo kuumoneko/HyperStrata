@@ -18,7 +18,7 @@ bool cpu_iq8_enabled() noexcept;
 void cpu_iq8_override(int mode) noexcept;
 
 /// True when this CPU has AVX2+FMA+F16C (and this build compiled the x86-64 AVX2 8-row kernels) AND `type` is one of
-/// IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), IQ3_XXS (18), IQ3_S (21), IQ4_XS (23).
+/// Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14), IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), IQ3_XXS (18), IQ3_S (21), IQ4_XS (23).
 bool cpu_iq8_supported(int type) noexcept;
 
 /// Computes out[k] = dot(w_row, act_rows[k]) for k in [0, m) where `act_rows[k]` are Q8_K activation rows of length n

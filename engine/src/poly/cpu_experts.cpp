@@ -105,7 +105,7 @@ Rows rows_of(int type) {
 
 thread_local bool in_task = false;   // this thread is running a task of a batch
 
-constexpr int kUses = 8;   // an expert's uses taken together by the gate and up products
+constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
 
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every

@@ -1,6 +1,7 @@
 // src/poly/cpu_iq8_test.cpp - Parity and microbenchmark for 8-row AVX2/AVX-VNNI IQ CPU kernels (STRATA_POLY_CPU_IQ8=1).
 //
-// Verifies tight FP32 parity against existing strata_quant dot_rows_kernel / dot_kernel across m in {5, 6, 7, 8, 16}
+// Verifies tight FP32 parity against the CPU experts' several-rows dot and the quant layer's single-row dot across
+// m in {5, 6, 7, 8, 16}
 // for IQ2_XXS (16), IQ2_XS (17), IQ2_S (22), IQ3_XXS (18), IQ3_S (21), IQ4_XS (23), bitwise parity between AVX2 and
 // AVX-VNNI when available, plus end-to-end cpu_experts() parity for m = 8.
 //
@@ -46,6 +47,12 @@ void fill_iq_blocks(Q::Type t, std::vector<uint8_t>& w, int blocks, std::mt19937
             const uint16_t hmin = scale_half(rng);
             std::memcpy(ptr + 0, &h, 2);
             std::memcpy(ptr + 2, &hmin, 2);
+        } else if (t == Q::Type::Q5_K) {
+            const uint16_t hmin = scale_half(rng);
+            std::memcpy(ptr + 0, &h, 2);           // block_q5_K: fp16 d at offset 0
+            std::memcpy(ptr + 2, &hmin, 2);         // fp16 dmin at offset 2
+        } else if (t == Q::Type::Q6_K) {
+            std::memcpy(ptr + 208, &h, 2);          // block_q6_K: fp16 d at offset 208 (end of 210-byte block)
         } else {
             std::memcpy(ptr, &h, 2);  // IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS store fp16 d at offset 0
         }
@@ -65,7 +72,7 @@ int main(int argc, char** argv) {
     }
 
     const Q::Type kTypes[] = {
-        Q::Type::Q3_K,    Q::Type::Q4_K,
+        Q::Type::Q3_K,    Q::Type::Q4_K,    Q::Type::Q5_K,   Q::Type::Q6_K,
         Q::Type::IQ2_XXS, Q::Type::IQ2_XS, Q::Type::IQ2_S,
         Q::Type::IQ3_XXS, Q::Type::IQ3_S,  Q::Type::IQ4_XS,
     };
