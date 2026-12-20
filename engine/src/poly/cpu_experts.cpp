@@ -1,5 +1,6 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "cpu_iq_avx2_8row.hpp"
 
 #include "strata/platform/cpu_relax.hpp"
 #include "strata/poly/cpu_topology.hpp"
@@ -9,6 +10,7 @@
 #include "strata/quant/types.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -26,6 +28,27 @@ constexpr int kRowsStep = 4;   // a gate and up task's rows are a multiple of th
 constexpr int kRowsPerDownTask = 16;
 constexpr int kRowsOnCaller = 4;   // up to this many rows' activations are quantized by the caller's thread
 constexpr int kSpinsBeforeSleep = 4000;   // short spin (~120-200 us) before sleeping so host/control threads aren't starved
+constexpr int kSpinCheckBatch = 256;       // check steady_clock every 256 pauses (~5-10 us, negligible overhead)
+
+// Time-based hybrid spin-wait budget in microseconds (STRATA_POLY_CPU_SPIN_US).
+// Bridges GPU layer/draft gaps (0.5-2.0 ms) so Windows 11 workers avoid OS WaitOnAddress wake jitter across 40 layers/step.
+// Set STRATA_POLY_CPU_SPIN_US=0 to revert to legacy fixed kSpinsBeforeSleep.
+int64_t cpu_spin_us() noexcept {
+    static const int64_t us = []() -> int64_t {
+        const char* v = std::getenv("STRATA_POLY_CPU_SPIN_US");
+        if (v && *v) {
+            const long long n = std::atoll(v);
+            if (n <= 0) return 0;
+            return n > 20000 ? 20000 : static_cast<int64_t>(n);
+        }
+#if defined(_WIN32)
+        return 2500;
+#else
+        return 0;
+#endif
+    }();
+    return us;
+}
 
 namespace Q = strata::quant;
 
@@ -71,11 +94,13 @@ struct Rows {
     int act_blck = 1;      // values a block of the activations
     size_t act_block = 4;  // bytes a block of the activations
     int act_type = 0;      // which activations: two types with the same one share a row of them
+    int weight_type = 0;    // ggml tensor type of the weights
     size_t row(int64_t n) const { return (size_t) (n / act_blck) * act_block; }
 };
 
 Rows rows_of(int type) {
     Rows r;
+    r.weight_type = type;
     const Q::TypeInfo* t = Q::type_info(type);
     if (t == nullptr) return r;
     if (t->type == Q::Type::F32 || t->type == Q::Type::F16 || t->type == Q::Type::BF16) {
@@ -107,11 +132,37 @@ thread_local bool in_task = false;   // this thread is running a task of a batch
 
 constexpr int kUses = 16;   // an expert's uses taken together by the gate and up products (covers M<=15 verify windows)
 
+int cpu_iq8_min_m(int type, bool has_dots) noexcept {
+    static const int env_min_m = [] {
+        const char* v = std::getenv("STRATA_POLY_CPU_IQ8_MIN_M");
+        if (v && *v) {
+            const int n = std::atoi(v);
+            if (n >= 1 && n <= kUses) return n;
+        }
+        return 0;
+    }();
+    if (env_min_m > 0) return env_min_m;
+    // Types without a 4-row dot_rows_kernel (IQ2_XS, IQ3_S) or whose dot_rows_kernel tiles by <=2 / is slower
+    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; types with a fast 4-row dot_rows_kernel
+    // (Q3_K, IQ2_XXS, IQ3_XXS, IQ2_S) use t.dots for m=2..4 and switch to single-pass 8-row at m >= 5.
+    if (!has_dots || type == 12 || type == 13 || type == 14 || type == 17 || type == 21 || type == 23) return 2;
+    return 5;
+}
+
 // s[q][k] = weight row q of the nr rows at w (row_bytes apart) times activation row a[k], for k < m: four rows a call
 // where the format has a four-row kernel and no several-activations kernel covers the uses, else a row a call.  Every
 // value is the bits of t.dot's for that pair, whichever way it is taken.
 void products(const Rows& t, int n, int nr, int m, float (*s)[kUses], const uint8_t* w, size_t row_bytes,
               const void* const* a) {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    if (m >= cpu_iq8_min_m(t.weight_type, t.dots != nullptr) && (n % 256) == 0 && cpu_iq8_enabled() &&
+        cpu_iq8_supported(t.weight_type)) {
+        for (int q = 0; q < nr; ++q) {
+            cpu_iq8_dot_rows(t.weight_type, n, m, s[q], w + (size_t) q * row_bytes, a);
+        }
+        return;
+    }
+#endif
     if (nr == 4 && t.x4 && !(m > 1 && t.dots)) {
         for (int k = 0; k < m; ++k) {
             float o[4];
@@ -177,7 +228,9 @@ bool Workers::drain(Batch& b) {
 void Workers::loop(int i) {
     lower_background_thread_priority();
     std::atomic<int>& busy = busy_[(size_t) i].on;
+    const int64_t spin_us = cpu_spin_us();
     int idle = 0;
+    std::chrono::steady_clock::time_point idle_t0{};
     uint32_t seen = posted_.load() - 1;   // the count at which this worker last found nothing to do
     while (!quit_.load(std::memory_order_relaxed)) {
         const uint32_t now = posted_.load(std::memory_order_acquire);
@@ -196,7 +249,20 @@ void Workers::loop(int i) {
             }
             seen = now;
         }
-        if (++idle < kSpinsBeforeSleep) {
+        if (spin_us > 0) {
+            if (idle == 0) idle_t0 = std::chrono::steady_clock::now();
+            ++idle;
+            if ((idle & (kSpinCheckBatch - 1)) != 0) {
+                strata_cpu_pause();
+                continue;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - idle_t0).count();
+            if (elapsed < spin_us) {
+                strata_cpu_pause();
+                continue;
+            }
+        } else if (++idle < kSpinsBeforeSleep) {
             strata_cpu_pause();
             continue;
         }
@@ -244,8 +310,10 @@ Aside::~Aside() {
 // few hundred microseconds after the last while a model answers.
 void Aside::loop() {
     lower_background_thread_priority();
+    const int64_t spin_us = cpu_spin_us();
     uint32_t seen = 0;
     int idle = 0;
+    std::chrono::steady_clock::time_point idle_t0{};
     while (true) {
         const uint32_t now = posted_.load(std::memory_order_acquire);
         if (quit_.load(std::memory_order_relaxed)) return;
@@ -260,7 +328,20 @@ void Aside::loop() {
             idle = 0;
             continue;
         }
-        if (++idle < kSpinsBeforeSleep) {
+        if (spin_us > 0) {
+            if (idle == 0) idle_t0 = std::chrono::steady_clock::now();
+            ++idle;
+            if ((idle & (kSpinCheckBatch - 1)) != 0) {
+                strata_cpu_pause();
+                continue;
+            }
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - idle_t0).count();
+            if (elapsed < spin_us) {
+                strata_cpu_pause();
+                continue;
+            }
+        } else if (++idle < kSpinsBeforeSleep) {
             strata_cpu_pause();
             continue;
         }
@@ -623,18 +704,39 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
 
         static thread_local std::vector<float> one;   // an output value of every use, for each of up to four rows
         one.resize((size_t) 4 * n);
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+        const bool iq8_down = (n_ff % 256) == 0 && cpu_iq8_enabled() && cpu_iq8_supported(d_type);
+#endif
         for (int r = r0; r < r1;) {
             const int nr = td.x4 && r + 4 <= r1 ? 4 : 1;   // four rows a call where the format has a four-row kernel
             for (int u = 0; u < n_run; ++u) {
                 const uint8_t* down = experts[byp[runp[u]]].down + (size_t) r * d_row;
-                if (multirow_down && rows > 1 && nr == 1 && td.dots && runp[u + 1] - runp[u] > 1) {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+                if (iq8_down && runp[u + 1] - runp[u] >= cpu_iq8_min_m(d_type, td.dots != nullptr)) {
                     for (int i = runp[u]; i < runp[u + 1];) {
                         const int m = std::min(kUses, runp[u + 1] - i);
                         const void* a[kUses];
-                        float o[kUses];
                         for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
-                        td.dots(n_ff, m, o, down, a);
-                        for (int k = 0; k < m; ++k) one[(size_t) byp[i + k]] = o[k];
+                        for (int q = 0; q < nr; ++q) {
+                            float o[kUses];
+                            cpu_iq8_dot_rows(d_type, n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) q * n + (size_t) byp[i + k]] = o[k];
+                        }
+                        i += m;
+                    }
+                    continue;
+                }
+#endif
+                if (multirow_down && rows > 1 && td.dots && runp[u + 1] - runp[u] > 1) {
+                    for (int i = runp[u]; i < runp[u + 1];) {
+                        const int m = std::min(kUses, runp[u + 1] - i);
+                        const void* a[kUses];
+                        for (int k = 0; k < m; ++k) a[k] = hqp + (size_t) byp[i + k] * h_bytes;
+                        for (int q = 0; q < nr; ++q) {
+                            float o[kUses];
+                            td.dots(n_ff, m, o, down + (size_t) q * d_row, a);
+                            for (int k = 0; k < m; ++k) one[(size_t) q * n + (size_t) byp[i + k]] = o[k];
+                        }
                         i += m;
                     }
                     continue;

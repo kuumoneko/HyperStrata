@@ -2,6 +2,8 @@
 // Compiled with -mavx2 -mfma -mf16c (GCC/Clang) or /arch:AVX2 (MSVC). Zero static constructors.
 #include "cpu_iq_avx2_8row.hpp"
 
+#include "strata/quant/isa.hpp"
+
 #include <cstdlib>
 
 #define STRATA_POLY_IQ8_VNNI 0
@@ -9,6 +11,8 @@
 #include "cpu_iq_avx2_8row.inc"
 
 namespace strata::poly {
+
+namespace Q = strata::quant;
 
 // Public wrapper definitions — declared in cpu_iq_avx2_8row.hpp but not yet implemented.
 
@@ -31,15 +35,27 @@ static inline bool is_iq_type(int type) noexcept {
 }
 
 bool cpu_iq8_supported(int type) noexcept {
-    // Check AVX2 availability at runtime (FMA+F16C implied by AVX2 on modern CPUs)
-    // At compile time we always have the code; the override controls whether it's used.
-    if (!is_iq_type(type)) return false;
-    // Runtime: check if the feature is enabled (via override or compile flag)
-    return cpu_iq8_enabled();
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+    if (!Q::isa_ok(Q::Isa::Avx2)) return false;
+    return is_iq_type(type);
+#else
+    (void) type;
+    return false;
+#endif
 }
 
 void cpu_iq8_dot_rows(int type, int n, int m, float* out, const uint8_t* w_row, const void* const* act_rows) noexcept {
+#ifdef STRATA_POLY_HAVE_CPU_IQ8
+#ifdef STRATA_POLY_HAVE_CPU_IQ8_VNNI
+    if (Q::isa_ok(Q::Isa::AvxVnni)) {
+        detail::cpu_iq8_dot_rows_avxvnni(type, n, m, out, w_row, act_rows);
+        return;
+    }
+#endif
     detail::cpu_iq8_dot_rows_avx2(type, n, m, out, w_row, act_rows);
+#else
+    (void) type; (void) n; (void) m; (void) out; (void) w_row; (void) act_rows;
+#endif
 }
 
 } // namespace strata::poly

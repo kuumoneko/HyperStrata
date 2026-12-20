@@ -78,6 +78,23 @@ int main(int argc, char** argv) {
     };
 
     int failures = 0;
+    for (const int tid : {11, 12, 13, 14}) {
+        if (!P::cpu_iq8_supported(tid)) {
+            std::fprintf(stderr, "FAIL cpu_iq8_supported(%d) is false (Q3_K/Q4_K/Q5_K/Q6_K)\n", tid);
+            ++failures;
+        }
+    }
+    P::cpu_iq8_override(0);
+    if (P::cpu_iq8_enabled()) {
+        std::fprintf(stderr, "FAIL cpu_iq8_override(0) left cpu_iq8_enabled() true\n");
+        ++failures;
+    }
+    P::cpu_iq8_override(1);
+    if (!P::cpu_iq8_enabled()) {
+        std::fprintf(stderr, "FAIL cpu_iq8_override(1) left cpu_iq8_enabled() false\n");
+        ++failures;
+    }
+    P::cpu_iq8_override(-1);
     const Q::Arith arith = Q::default_arith();
 
     for (const Q::Type t : kTypes) {
@@ -185,12 +202,21 @@ int main(int argc, char** argv) {
         const float inf = std::numeric_limits<float>::infinity();
 
         P::cpu_iq8_override(0);
+        if (P::cpu_iq8_enabled()) {
+            std::fprintf(stderr, "FAIL e2e %s: override(0) did not disable the IQ8 path\n", ti->name);
+            ++failures;
+        }
         P::cpu_experts(workers, exps.data(), rows, rows, tid, tid, tid, n_embd, n_ff, x.data(), inf, false, out_ref.data());
         P::cpu_iq8_override(1);
+        if (!P::cpu_iq8_enabled()) {
+            std::fprintf(stderr, "FAIL e2e %s: override(1) did not enable the IQ8 path\n", ti->name);
+            ++failures;
+        }
         P::cpu_experts(workers, exps.data(), rows, rows, tid, tid, tid, n_embd, n_ff, x.data(), inf, false, out_iq8.data());
         P::cpu_iq8_override(-1);
 
         double max_abs = 0.0, sq_diff = 0.0, sq_ref = 0.0;
+        size_t diff_vals = 0;
         for (size_t i = 0; i < out_ref.size(); ++i) {
             const double r = static_cast<double>(out_ref[i]);
             const double g = static_cast<double>(out_iq8[i]);
@@ -198,11 +224,14 @@ int main(int argc, char** argv) {
             max_abs = std::max(max_abs, ad);
             sq_diff += ad * ad;
             sq_ref += r * r;
+            if (out_ref[i] != out_iq8[i]) ++diff_vals;
         }
         const double l2_rel = (sq_ref > 0.0) ? std::sqrt(sq_diff / sq_ref) : std::sqrt(sq_diff);
-        const bool bad = (l2_rel > 2e-3);
-        std::printf("cpu_iq8_e2e:  %-8s rows=8 max_abs=%.2e l2_rel=%.2e  %s\n", ti->name, max_abs, l2_rel,
-                    bad ? "FAIL" : "ok");
+        const bool took_iq8 = diff_vals > 0;
+        if (!took_iq8) std::fprintf(stderr, "FAIL e2e %s: override path produced identical output (dispatch not taken)\n", ti->name);
+        const bool bad = (l2_rel > 2e-3) || !took_iq8;
+        std::printf("cpu_iq8_e2e:  %-8s rows=8 max_abs=%.2e l2_rel=%.2e diff=%zu  %s\n", ti->name, max_abs, l2_rel,
+                    diff_vals, bad ? "FAIL" : "ok");
         if (bad) ++failures;
     }
 
