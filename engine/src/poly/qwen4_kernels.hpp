@@ -169,6 +169,14 @@ bool q4_gr_down_silu_quant(int w_type, const void* w, const void* xn_xq, const f
                            float* lo, void* lo_xq, float* inject, unsigned* q8_cnt,
                            int hc_dim, int hc_lr, int hc, bool has_inject, int rows, void* stream);
 
+/// Split-K INT8 Tensor Core GR down(+inject) for a prompt batch (sm_80+ CUDA, rows 1..16):
+/// lo = silu(in/hc), optional Q8_1, and inject, as q4_gr_down_silu_quant.
+/// splitk_scratch: >= 8 * (hc_lr + hc) * rows floats; the largest split_k that fits is used.
+/// False (nothing launched) when unsupported, geometry outside 1..16, or scratch too small.
+bool q4_gr_down_q8_mma(const void* w, const void* xn_xq, float* lo, void* lo_xq, float* inject,
+                       float* splitk_scratch, size_t scratch_floats, int hc_dim, int hc_lr, int hc,
+                       bool has_inject, int rows, void* stream);
+
 /// Fused GR up GEMV + sigmoid gate + stream mean + optional Q8_1 quantization of mixed (rows in 1..8).
 /// Eliminates the [rows, hc * n_embd] gr_gate_ DRAM round-trip and separate gate_mean launch.
 /// Uses 4 columns per block (n_embd / 4 blocks) to saturate high-SM GPUs (RTX 4090/5090).

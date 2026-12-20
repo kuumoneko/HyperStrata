@@ -197,7 +197,11 @@ private:
     void gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq, float* out_inj, int n);
     void gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                              float* out_mixed, void* out_xq, float* out_inj, int n);
-    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n);
+    void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
+                   const float* r_fused = nullptr);
+    bool gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n,
+                     const float* rs = nullptr, const float* w_norm = nullptr);
+    bool gr_up_fusable(const GrWeights& w, int n) const;
 
     void prepare_ple(const int32_t* tokens, int n, bool async_stream, bool direct_metal = false);
     void ple(Block& B, int n);
@@ -285,8 +289,13 @@ private:
     int axes_n_ = 0;
     uint64_t axes_set_ = 0;
 
+#if !defined(STRATA_GPU_METAL)
+    float* gr_inv_ = nullptr;
+#endif
+
     // Device scratch
     float *gr_xn_ = nullptr, *gr_lo_inj_ = nullptr, *gr_lo_ = nullptr, *gr_gate_ = nullptr;
+    uint16_t *gr_lob_ = nullptr, *gr_wup_ = nullptr;
     // -- bit-plane LM head (STRATA_POLY_LM_HEAD_SM120)
     void* lm_head_sm120_ = nullptr;   ///< Q4BitplaneHead* (opaque to avoid header include in .hpp)
     float *gr_inj_attn_ = nullptr, *gr_inj_ffn_ = nullptr;
