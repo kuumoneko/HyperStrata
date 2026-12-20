@@ -525,6 +525,8 @@ public:
 protected:
     /// Reserved host RAM budget for parked conversations in bytes (from Options::conversation_cache_mib).
     size_t conversation_cache_ram_bytes() const;
+    /// Architecture-specific pending cold expert RAM demand for PLE warmup budgeting. Base class returns 0.
+    virtual size_t pending_cold_expert_ram_bytes() const;
     /// Optional architecture hook called by shrink_host_ram() to stop background mmap warmers and
     /// release architecture-owned mapped host pages (e.g. Qwen4's mmap'd PLE table).
     virtual size_t shrink_arch_host_ram(size_t target_bytes) { (void) target_bytes; return 0; }

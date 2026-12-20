@@ -46,6 +46,7 @@
 #elif defined(__linux__)
 #include <sys/mman.h>
 #endif
+#include "ple_warmer_os.hpp"
 
 namespace strata::poly {
 namespace {
@@ -1211,6 +1212,12 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
     };
     if (n >= 4 && workers_) workers_->run(n, dequant_tok);
     else for (int t = 0; t < n; ++t) dequant_tok(t);
+    if (ple_table_ && n > 0 && ple_n_heads_ > 0) {
+        const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+        const size_t rows_touched = saturating_mul_sz((size_t) n, (size_t) ple_n_heads_);
+        const size_t row_span = std::max(ple_row_bytes_, ple_os_page_bytes());
+        ple_warmer_.note_touched(saturating_mul_sz(rows_touched, row_span), total);
+    }
 
     if (direct_dst) {
         ple_inflight_ = false;
@@ -1283,50 +1290,65 @@ void Qwen4::ple(Block& B, int n) {
     }
 }
 
+// ---- Host RAM Availability Query ----
+
+static size_t host_ram_available() noexcept {
+#if defined(_WIN32)
+    MEMORYSTATUS info;
+    info.dwLength = sizeof(info);
+    GlobalMemoryStatus(&info);
+    // In this SDK version _MEMORYSTATUS uses SIZE_T dwAvailPhys (not dwAvailPhysical).
+    return static_cast<size_t>(info.dwAvailPhys);
+#elif defined(__linux__) || defined(__APPLE__)
+    struct sysinfo si;
+    if (sysinfo(&si) == 0) return static_cast<size_t>(si.freeram) * static_cast<size_t>(si.mem_unit);
+    return 0;
+#else
+    return 0;
+#endif
+}
+
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::start_ple_warmer() {
-    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.joinable()) return;
-    const size_t total = (size_t) ple_table_rows_ * ple_row_bytes_;
-    size_t avail = 0;
+    if (!has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0 || ple_warmer_.active()) return;
+    const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+    const size_t avail = host_ram_available();
+    const size_t pending_cold = pending_cold_expert_ram_bytes();
+    const size_t conv_cache = conversation_cache_ram_bytes();
+    // Only warm once load() has finished sizing VRAM/RAM experts and only when the host comfortably
+    // holds the entire PLE table alongside pending cold routed experts, conversation cache, and >= 4 GiB headroom.
+    if (!should_warm_ple_table(avail, total, pending_cold, conv_cache)) return;
+    constexpr size_t kChunk = size_t(4) << 20;
+    const size_t pg = ple_os_page_bytes();
 #if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
-#elif defined(__linux__)
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[128];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof(line), f))
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-        std::fclose(f);
-        avail = kb << 10;
-    }
+    // On Windows, release each warmed chunk from the active Working Set to the Standby List so
+    // warmed PLE pages stay hot in Standby RAM without pinning active WS or starving ullAvailPhys.
+    auto release_chunk = [](const uint8_t* p, size_t n) { (void) drop_ple_mmap_pages(p, n); };
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, nullptr, release_chunk);
+#else
+    auto willneed = [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); };
+    (void) ple_warmer_.start(ple_table_, total, pg, kChunk, willneed, nullptr);
 #endif
-    // Check whether background-warming fits with pending cold-expert RAM and OS headroom.
-    if (!should_warm_ple_table(0)) return;
-    ple_warm_stop_.store(false, std::memory_order_relaxed);
-    const uint8_t* base = ple_table_;
-    ple_warmer_ = std::thread([this, base, total] {
-        constexpr size_t kChunk = size_t(4) << 20;
-        volatile uint8_t sink = 0;
-        for (size_t off = 0; off < total; off += kChunk) {
-            if (ple_warm_stop_.load(std::memory_order_relaxed)) break;
-            const size_t len = std::min(kChunk, total - off);
-#if defined(__linux__)
-            const uintptr_t a = (uintptr_t) (base + off) & ~uintptr_t(4095);
-            const uintptr_t b = (uintptr_t) (base + off + len);
-            if (b > a) (void) madvise((void*) a, b - a, MADV_WILLNEED);
-#endif
-            for (size_t i = 0; i < len; i += 4096) sink ^= base[off + i];
-        }
-        (void) sink;
-    });
 }
 
 void Qwen4::stop_ple_warmer() {
-    ple_warm_stop_.store(true, std::memory_order_relaxed);
-    if (ple_warmer_.joinable()) ple_warmer_.join();
+    ple_warmer_.stop();
+}
+
+size_t Qwen4::drop_ple_pages(size_t target_bytes) {
+    if (target_bytes == 0 || !has_ple_ || !ple_table_ || ple_table_rows_ == 0 || ple_row_bytes_ == 0) {
+        ple_warmer_.stop();
+        return 0;
+    }
+    const size_t total = saturating_mul_sz((size_t) ple_table_rows_, ple_row_bytes_);
+    const bool force = (target_bytes == SIZE_MAX);
+    return ple_warmer_.drop_pages(ple_table_, total, force,
+                                  [](const uint8_t* p, size_t n) { return drop_ple_mmap_pages(p, n); });
+}
+
+size_t Qwen4::shrink_arch_host_ram(size_t target_bytes) {
+    return drop_ple_pages(target_bytes);
 }
 
 bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n) {

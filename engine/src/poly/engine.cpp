@@ -5483,6 +5483,11 @@ size_t Engine::conversation_cache_ram_bytes() const {
                : 0;
 }
 
+// Architecture-specific pending cold expert RAM demand for PLE warmup budgeting.
+// Base class returns 0; Qwen4 overrides to report the number of bytes that will be faulted
+// from the mapped PLE table for the next batch's cold routed experts.
+size_t Engine::pending_cold_expert_ram_bytes() const { return 0; }
+
 size_t Engine::shrink_host_ram() {
     size_t freed = 0;
     if (!in_read_) {

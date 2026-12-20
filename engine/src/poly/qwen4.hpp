@@ -11,6 +11,7 @@
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gdn_mma_control.hpp"
+#include "ple_warmer.hpp"
 
 #include <array>
 #include <atomic>
@@ -213,6 +214,8 @@ private:
     bool lin_mixed(const Dev* const* ws, float* const* ys, int count, int n);
     void start_ple_warmer();
     void stop_ple_warmer();
+    size_t drop_ple_pages(size_t target_bytes = SIZE_MAX);
+    size_t shrink_arch_host_ram(size_t target_bytes) override;
     void store_ring(Block& B, int64_t pos, int n, const float* ks, const float* vs);
     void attn_run_stream(Block& B, int il, int64_t pos, int n);
     void attn_stream_dense(Block& B, int il, int64_t pos, int n, const float* q, float* out);
@@ -277,8 +280,7 @@ private:
     bool ple_inflight_ = false;
     bool ple_wait_needed_ = false;
     bool gr_deferred_write_ = false;
-    std::atomic<bool> ple_warm_stop_{false};
-    std::thread ple_warmer_;
+    PleWarmer ple_warmer_;
     int prev_b6_rows_ = -1;
 
     // Image rotary axes

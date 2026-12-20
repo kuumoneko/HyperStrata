@@ -5,16 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#endif
-#ifdef max
-#undef max
-#endif
-#ifdef min
-#undef min
-#endif
+
 #include <vector>
 
 namespace strata::poly {
@@ -74,26 +65,52 @@ inline size_t compute_unbounded_lock_cap(size_t avail_phys_bytes, size_t cached_
     return r.avail_known ? r.safe_avail_phys_bytes : SIZE_MAX;
 }
 
-// Checks whether background-warming of the PLE table fits with pending cold-expert RAM and OS headroom.
-inline bool should_warm_ple_table(size_t pending_cold_bytes) {
-    size_t avail = 0;
-#if defined(_WIN32)
-    MEMORYSTATUSEX st{};
-    st.dwLength = sizeof(st);
-    if (GlobalMemoryStatusEx(&st)) avail = (size_t) st.ullAvailPhys;
-#elif defined(__linux__)
-    if (FILE* f = std::fopen("/proc/meminfo", "r")) {
-        char line[128];
-        size_t kb = 0;
-        while (std::fgets(line, sizeof(line), f))
-            if (std::sscanf(line, "MemAvailable: %zu kB", &kb) == 1) break;
-        std::fclose(f);
-        avail = kb << 10;
+// Page-size rounding up helper.
+inline size_t round_up_page_sz(size_t n, size_t page_bytes) {
+    if (n == 0 || page_bytes <= 1) return n;
+    const size_t rem = n % page_bytes;
+    return rem == 0 ? n : saturating_add_sz(n, page_bytes - rem);
+}
+
+// Estimates physical RAM still to be faulted from a file-backed .tmaclut mapping on one card.
+// Whenever any routed experts live outside VRAM (!all_cached), every unlocked, untouched expert on
+// the card's MoE layers can fault on CPU misses (both unpreferred cold experts and VRAM experts
+// later evicted by swaps), so all of them are counted rather than only preferred ones.
+// When all_cached is true, no CPU expert misses occur at load, so pending LUT RAM is 0.
+inline size_t pending_mapped_cold_lut_bytes(bool all_cached, size_t n_expert, size_t page_bytes,
+                                          const std::vector<size_t>& layer_packed_bytes,
+                                          const std::vector<uint8_t>& locked,
+                                          const std::vector<uint8_t>& touched) {
+    if (all_cached || n_expert == 0 || page_bytes == 0) return 0;
+    size_t pending = 0;
+    for (size_t il = 0; il < layer_packed_bytes.size(); ++il) {
+        const size_t packed = layer_packed_bytes[il];
+        if (packed == 0) continue;
+        const size_t expert_bytes = round_up_page_sz(packed, page_bytes);
+        const size_t row = saturating_mul_sz(il, n_expert);
+        for (size_t e = 0; e < n_expert; ++e) {
+            const size_t x = saturating_add_sz(row, e);
+            const bool is_locked = x < locked.size() && locked[x] != 0;
+            const bool is_touched = x < touched.size() && touched[x] != 0;
+            if (!is_locked && !is_touched) pending = saturating_add_sz(pending, expert_bytes);
+        }
     }
-#endif
-    // On Windows we must also avoid Shared GPU Memory — reserve PLE headroom on the host side.
-    const size_t effective_avail = (avail > pending_cold_bytes) ? (avail - pending_cold_bytes) : size_t(0);
-    return effective_avail >= kPleWarmHeadroomBytes;
+    return pending;
+}
+
+// Returns true iff background-warming Qwen4's mmap'd PLE table fits comfortably alongside
+// pending (not-yet-resident) cold routed expert RAM demand, reserved conversation cache RAM,
+// and OS headroom.
+// Buffers already allocated synchronously before on_loaded() (e.g., cold_lut_buf_, pinned mirror,
+// or mlock'd pool) are already reflected in avail_phys_bytes and must not be double-counted in
+// pending_cold_expert_bytes.
+inline bool should_warm_ple_table(size_t avail_phys_bytes, size_t ple_bytes, size_t pending_cold_expert_bytes,
+                                  size_t conversation_cache_bytes = 0,
+                                  size_t headroom_bytes = kPleWarmHeadroomBytes) {
+    if (ple_bytes == 0 || avail_phys_bytes == 0) return false;
+    const size_t pending = saturating_add_sz(pending_cold_expert_bytes, conversation_cache_bytes);
+    const size_t need = saturating_add_sz(saturating_add_sz(ple_bytes, pending), headroom_bytes);
+    return avail_phys_bytes > need;
 }
 
 struct ColdExpertCand {
