@@ -2663,6 +2663,9 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata-poly: a cache option is negative or too large\n");
         return 2;
     }
+    if (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0) {
+        o.conversation_cache_mib = cache.o.park_mib;
+    }
 
     std::unique_ptr<Engine> loaded;
     try {

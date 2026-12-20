@@ -5483,10 +5483,28 @@ size_t Engine::conversation_cache_ram_bytes() const {
                : 0;
 }
 
-// Architecture-specific pending cold expert RAM demand for PLE warmup budgeting.
-// Base class returns 0; Qwen4 overrides to report the number of bytes that will be faulted
-// from the mapped PLE table for the next batch's cold routed experts.
-size_t Engine::pending_cold_expert_ram_bytes() const { return 0; }
+// Pending cold expert RAM demand for PLE warmup budgeting. File-backed cold-LUT mapping is
+// not part of this fork, so the mapped-LUT term of upstream 9b4b2c568 is omitted.
+size_t Engine::pending_cold_expert_ram_bytes() const {
+    size_t pending = 0;
+    if (!all_cached() && mirror_of_.empty()) {
+        if (pool_ && !opt_.lock_experts) pending = saturating_add_sz(pending, pool_bytes_);
+        if (!bounded_pinned_) {
+            for (size_t il = 0; il < layers_.size(); ++il) {
+                const Layer& L = layers_[il];
+                if (!L.moe) continue;
+                const uint8_t* k = kept_.empty() ? nullptr : kept_.data() + il * (size_t) n_expert_;
+                for (int e = 0; e < n_expert_; ++e) {
+                    if (L.slot[(size_t) e] || has_cold_lut((int) il, e)) continue;
+                    if (opt_.ram_experts_mib < 0 || (k && k[e])) {
+                        pending = saturating_add_sz(pending, L.gu2() + L.d_bytes);
+                    }
+                }
+            }
+        }
+    }
+    return next_ ? saturating_add_sz(pending, next_->pending_cold_expert_ram_bytes()) : pending;
+}
 
 size_t Engine::shrink_host_ram() {
     size_t freed = 0;
