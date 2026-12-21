@@ -18,6 +18,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/poly/kernels.hpp"
+#include "kv_q4_direct.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "strata/gpu/runtime.hpp"
 #endif
@@ -176,7 +177,7 @@ void Qwen4::load_geometry() {
     n_head_ = shape_i("attention.head_count");
     n_kv_ = shape_i("attention.head_count_kv");
     head_dim_ = shape_i("attention.key_length");
-    if (codes_read() && (n_kv_ * head_dim_) % 32 != 0)
+    if ((codes_read() || opt_.kv_format == KvFmt::kQ4_0) && (n_kv_ * head_dim_) % 32 != 0)
         throw std::runtime_error("--kv " + std::string(opt_.kv_format == KvFmt::kQ4_0 ? "q4_0" : "q8_0") +
                                  " needs n_kv*head_dim to be a multiple of 32; got " + std::to_string(n_kv_ * head_dim_));
     const MetaValue* rot = find("rope.dimension_count");
@@ -556,7 +557,19 @@ size_t Qwen4::extra_bytes() const { return extra_bytes_; }
 
 int Qwen4::widest() const { return std::max({hc_dim_, d_inner_, n_head_ * head_dim_, 2 * n_embd_}); }
 
+void Qwen4::set_q4_direct() {
+    const char* env = std::getenv("STRATA_KV_Q4_DIRECT");
+    const bool requested = env && std::atoi(env) != 0 ? true : opt_.kv_q4_direct;
+#if defined(STRATA_GPU_METAL)
+    if (requested) std::fprintf(stderr, "strata-poly: STRATA_KV_Q4_DIRECT is not available on this backend\n");
+    kv_q4_direct_ = false;
+#else
+    kv_q4_direct_ = kv_q4::gate(requested, opt_.kv_format == KvFmt::kQ4_0, kv_ring(), basinkv_on());
+#endif
+}
+
 void Qwen4::alloc_caches() {
+    set_q4_direct();
     const int ring = kv_ring();
     if (ring > 0 && !axes_)
         std::fprintf(stderr, "strata-poly: Qwen4 KV resident: %d cells in VRAM, %d in pinned RAM\n",
@@ -627,18 +640,27 @@ void Qwen4::alloc_caches() {
                 codes += 2 * width;
                 scales += 2 * width / 32;
             } else if (opt_.kv_format == KvFmt::kQ4_0) {
-                if (ring == 0) {
-                    B.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
-                    B.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
-                }
-                B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
-                B.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
-                B.v_codes = (int8_t*) kv_alloc(codes_row, 1);
-                B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
-                if (ring > 0 && !axes_) {
-                    const size_t full = (size_t) opt_.max_context;
-                    B.h_k_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention k_q4");
-                    B.h_v_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention v_q4");
+                if (q4_direct(B)) {
+                    // Direct: dense layers use separate quants+scales planes; codes_row is width bytes, we need width/2.
+                    const size_t qrow = codes_row / 2;
+                    B.k_codes = (int8_t*) kv_alloc(qrow, 1);
+                    B.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                    B.v_codes = (int8_t*) kv_alloc(qrow, 1);
+                    B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                } else {
+                    if (ring == 0) {
+                        B.k_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
+                        B.v_q4 = (block_q4_0*) kv_alloc(q4_row, 1);
+                    }
+                    B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
+                    B.k_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                    B.v_codes = (int8_t*) kv_alloc(codes_row, 1);
+                    B.v_scales = (uint16_t*) kv_alloc(scales_row, 1);
+                    if (ring > 0 && !axes_) {
+                        const size_t full = (size_t) opt_.max_context;
+                        B.h_k_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention k_q4");
+                        B.h_v_q4 = (block_q4_0*) hmalloc(full * q4_row, "pinned RAM attention v_q4");
+                    }
                 }
             } else if (opt_.kv_format == KvFmt::kQ8_0) {
                 B.k_codes = (int8_t*) kv_alloc(codes_row, 1);
@@ -824,6 +846,7 @@ void Qwen4::alloc_caches() {
 }
 
 void Qwen4::assign_scratch() {
+    set_q4_direct();
     const size_t n = (size_t) buf_rows_;
     const size_t heads = n * (size_t) n_head_ * (size_t) head_dim_;
     const size_t kv = n * (size_t) n_kv_ * (size_t) head_dim_;
@@ -916,7 +939,7 @@ void Qwen4::assign_scratch() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     score_ = fbuf(score_floats_);
 #endif
-    if (buf_rows_ >= kStageRows && codes_read()) {
+    if (buf_rows_ >= kStageRows && (codes_read() || q4_direct())) {
         work_halves_ = kQ8WorkRows * (size_t) n_kv_ * (size_t) head_dim_;
         q8w_ = fbuf((2 * work_halves_ + 1) / 2);
     }
@@ -1607,7 +1630,17 @@ void Qwen4::attn_store(Block& B, int64_t pos, int n, bool kv_proj_done) {
         return;
     }
     const int kv_stride = n_kv_ * head_dim_;
-    if (opt_.kv_format == KvFmt::kQ4_0) {
+    if (opt_.kv_format == KvFmt::kQ4_0 && q4_direct(B)) {
+        // Q4 direct: separate quants+scales planes, no codes/dequant path.
+        if (at) {
+            store_q4_at(k_, (uint8_t*) B.k_codes, B.k_scales, kv_stride, at, n, 0, st_);
+            store_q4_at(v_, (uint8_t*) B.v_codes, B.v_scales, kv_stride, at, n, 0, st_);
+        } else {
+            store_q4(k_, (uint8_t*) B.k_codes, B.k_scales, kv_stride, pos, n, st_);
+            store_q4(v_, (uint8_t*) B.v_codes, B.v_scales, kv_stride, pos, n, st_);
+        }
+    } else if (opt_.kv_format == KvFmt::kQ4_0) {
+        // QSA layers (or ring mode): packed block_q4_0 + dequant to Q8 codes.
         const int nb = kv_stride / 32;
         if (at) {
             store_q4_at(k_, B.k_q4, kv_stride, at, n, 0, st_);
@@ -2253,7 +2286,7 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
     int64_t first;
     const int32_t* axes = turns(pos, n, &first);
     const long long* at = recording_ ? at_ : nullptr;
-    const bool q8 = codes_read();
+    const bool q8 = codes_read(B);
 
     const bool use_qsa = B.idx_block > 0 && (at ? (room(n) > idx_top_k_) : (pos + n > qsa_dense_limit(B.idx_block)));
     // Always update QSA indexer raw ring and pooled keys (even while pos+n <= 2051) so later long context has all pools!
@@ -2288,10 +2321,13 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
     attn_store(B, pos, n, qkv_proj_done);
 
+    const bool q4d = q4_direct(B);
     const Kvq8 kq8 = q8 ? Kvq8{B.k_codes, B.k_scales, kv_rs_} : Kvq8{};
     const Kvq8 vq8 = q8 ? Kvq8{B.v_codes, B.v_scales, kv_rs_} : Kvq8{};
-    const uint16_t* kc = q8 ? nullptr : B.keys;
-    const uint16_t* vc = q8 ? nullptr : B.vals;
+    const uint16_t* kc = q8 || q4d ? nullptr : B.keys;
+    const uint16_t* vc = q8 || q4d ? nullptr : B.vals;
+    const Kvq4 kq4 = q4d ? Kvq4{(uint8_t*) B.k_codes, B.k_scales, 0} : Kvq4{};
+    const Kvq4 vq4 = q4d ? Kvq4{(uint8_t*) B.v_codes, B.v_scales, 0} : Kvq4{};
 
     if (use_qsa) {
         head_norm_rope(idx_qraw_, idx_dim_, fp(B.idx_q_norm), idx_q_, idx_dim_, idx_heads_, n_rot_, theta_scale_,
@@ -2312,21 +2348,23 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                           attn_scale_, 0, st_);
         }
     } else if (n >= kStageRows) {
-        uint16_t* kw = q8 ? (uint16_t*) q8w_ : nullptr;
-        uint16_t* vw = q8 ? kw + work_halves_ : nullptr;
-        if (!(fattn_ && (q8 ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_,
-                                       score_floats_, st_)
-                            : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_,
-                                        score_, score_floats_, st_))))
+        uint16_t* kw = (q8 || q4d) ? (uint16_t*) q8w_ : nullptr;
+        uint16_t* vw = (q8 || q4d) ? kw + work_halves_ : nullptr;
+        if (!(fattn_ && !q4d && (q8 ? fattn_q8(q_, kq8, vq8, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
+                                    : fattn_f16(q_, B.keys, B.vals, pos, n, att_, head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_))))
             attend_batch(blas_, q_, kc, vc, pos, n, score_, score_floats_, awork_, att_, head_dim_, n_head_, n_kv_,
-                         attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, q8 ? work_halves_ : 0);
+                          attn_scale_, st_, 0, 0, false, kq8, vq8, kw, vw, (q8 || q4d) ? work_halves_ : 0,
+                          nullptr, nullptr, nullptr, q4d ? kq4 : Kvq4{}, q4d ? vq4 : Kvq4{});
     } else if (!(fdec_ && pos >= fdec_from_ &&
-                 (q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
-                               attn_scale_, score_, score_floats_, st_)
-                     : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
-                                attn_scale_, score_, score_floats_, st_)))) {
+                  (q4d ? fdec_q4(q_, kq4, vq4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                  attn_scale_, score_, score_floats_, st_)
+                        : q8 ? fdec_q8(q_, kq8, vq8, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                        attn_scale_, score_, score_floats_, st_)
+                              : fdec_f16(q_, B.keys, B.vals, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_, n_kv_,
+                                          attn_scale_, score_, score_floats_, st_)))) {
         attend(q_, kc, vc, pos, n, score_, chunk_, att_, head_dim_, n_head_, n_kv_, attn_scale_, st_,
-               0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_);
+                0, 0, false, at, at ? room(n) : 0, 0, kq8, vq8, nullptr, score_floats_, nullptr,
+                q4d ? kq4 : Kvq4{}, q4d ? vq4 : Kvq4{});
     }
 
 #if !defined(STRATA_GPU_METAL)
@@ -2348,8 +2386,9 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
     const long long* at = at_;
     const bool q8 = opt_.kv_format == KvFmt::kQ8_0;
     const bool q4 = opt_.kv_format == KvFmt::kQ4_0;
-    const bool codes = q8 || q4;
+    const bool codes = q8 || (q4 && !q4_direct(B));
     const int ring = kv_ring();
+    const bool q4d = q4 && q4_direct(B);
     const size_t kv = (size_t) n_kv_ * head_dim_, hq = (size_t) n_head_ * head_dim_;
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
 
@@ -2427,7 +2466,20 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
         }
         Kvq8 kq{}, vq{};
         uint16_t *kc = nullptr, *vc = nullptr;
-        if (q4) {
+        Kvq4 kq4r{}, vq4r{};
+        if (q4d) {
+            // Q4 direct: separate quants+scales planes for dense layers.  store_q4_at() writes them (mutable
+            // pointers), while Kvq4 holds them as read-only for fdec_q4()/attend().
+            uint8_t* kqb = (uint8_t*) seq_buf(r.seq, B.k_codes);
+            uint8_t* vqb = (uint8_t*) seq_buf(r.seq, B.v_codes);
+            uint16_t* ksb = (uint16_t*) seq_buf(r.seq, B.k_scales);
+            uint16_t* vsb = (uint16_t*) seq_buf(r.seq, B.v_scales);
+            kq4r = {kqb, ksb, 0};
+            vq4r = {vqb, vsb, 0};
+            store_q4_at(k_ + (size_t) i * kv, kqb, ksb, (int) kv, ai, m, 0, st_);
+            store_q4_at(v_ + (size_t) i * kv, vqb, vsb, (int) kv, ai, m, 0, st_);
+        } else if (q4) {
+            // QSA layers: packed block_q4_0 + dequant to Q8 codes
             kq = {(int8_t*) seq_buf(r.seq, B.k_codes), (uint16_t*) seq_buf(r.seq, B.k_scales), 0};
             vq = {(int8_t*) seq_buf(r.seq, B.v_codes), (uint16_t*) seq_buf(r.seq, B.v_scales), 0};
             block_q4_0* kb = (block_q4_0*) seq_buf(r.seq, B.k_q4);
@@ -2462,12 +2514,15 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                           att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
                           attn_scale_, 0, st_);
         } else if (!(fdec_ && r.pos >= fdec_from_ &&
-                      (codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized, att_ + (size_t) i * hq,
-                                       head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
-                             : fdec_f16(q_ + (size_t) i * hq, kc, vc, r.pos, m, ai, sized, att_ + (size_t) i * hq,
-                                        head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))) {
+                      (q4d ? fdec_q4(q_ + (size_t) i * hq, kq4r, vq4r, r.pos, m, ai, sized, att_ + (size_t) i * hq,
+                                      head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
+                            : codes ? fdec_q8(q_ + (size_t) i * hq, kq, vq, r.pos, m, ai, sized, att_ + (size_t) i * hq,
+                                               head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
+                                    : fdec_f16(q_ + (size_t) i * hq, kc, vc, r.pos, m, ai, sized, att_ + (size_t) i * hq,
+                                                head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)))) {
             attend(q_ + (size_t) i * hq, kc, vc, r.pos, m, score_, chunk_, att_ + (size_t) i * hq, head_dim_, n_head_,
-                   n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq);
+                   n_kv_, attn_scale_, st_, 0, 0, false, ai, sized, 0, kq, vq, nullptr, 0, nullptr,
+                   q4d ? kq4r : Kvq4{}, q4d ? vq4r : Kvq4{});
         }
     }
 #if !defined(STRATA_GPU_METAL)
@@ -3054,14 +3109,48 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
     if (opt_.kv_format == KvFmt::kQ4_0) {
         const size_t q4_row = (size_t) n_kv_ * (head_dim_ / 32) * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
-        for (const Block& B : blocks_) {
-            if (!B.k_q4 && !B.h_k_q4) continue;
-            if (ring > 0) {
-                std::memcpy(dst, (const uint8_t*) B.h_k_q4 + at, bytes); dst += bytes;
-                std::memcpy(dst, (const uint8_t*) B.h_v_q4 + at, bytes); dst += bytes;
-            } else {
-                ck(cudaMemcpy(dst, (const uint8_t*) B.k_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows k_q4"); dst += bytes;
-                ck(cudaMemcpy(dst, (const uint8_t*) B.v_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows v_q4"); dst += bytes;
+        // STRATA_KV_Q4_DIRECT: dense layers use separate quants+scales on the device; re-pack to the file's packed
+        // block_q4_0 row.  QSA layers still use the packed format and are saved normally.  n rows of K, then of V per
+        // block.
+        if (q4_direct()) {
+            const size_t nb = (size_t) n_kv_ * (head_dim_ / 32), qrow = nb * 16, srow = nb * sizeof(uint16_t);
+            std::vector<uint8_t> q((size_t) n * qrow), s((size_t) n * srow);
+            const auto pack = [&](const void* quants, const uint16_t* scales) {
+                if (n > 0) {
+                    const size_t qoff = kv_q4::quants_off(first, nb), soff = kv_q4::scales_off(first, nb);
+                    ck(cudaMemcpy(q.data(), (const uint8_t*) quants + qoff, (size_t) n * qrow,
+                                  cudaMemcpyDeviceToHost), "save rows q4 quants");
+                    ck(cudaMemcpy(s.data(), (const uint8_t*) scales + soff, (size_t) n * srow,
+                                  cudaMemcpyDeviceToHost), "save rows q4 scales");
+                }
+                const size_t prow = nb * 18;  // packed block_q4_0 row size.
+                for (int64_t r = 0; r < n; ++r)
+                    kv_q4::pack_row(q.data() + (size_t) r * qrow, reinterpret_cast<const uint16_t*>(s.data()) + (size_t) r * nb, nb, dst + r * prow);
+            };
+            for (const Block& B : blocks_) {
+                if (B.idx_block == 0 && B.k_codes) {
+                    pack(B.k_codes, B.k_scales);
+                    pack(B.v_codes, B.v_scales);
+                } else if (!B.k_q4 && !B.h_k_q4) {
+                    continue;
+                } else if (ring > 0) {
+                    std::memcpy(dst, (const uint8_t*) B.h_k_q4 + at, bytes); dst += bytes;
+                    std::memcpy(dst, (const uint8_t*) B.h_v_q4 + at, bytes); dst += bytes;
+                } else {
+                    ck(cudaMemcpy(dst, (const uint8_t*) B.k_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows k_q4"); dst += bytes;
+                    ck(cudaMemcpy(dst, (const uint8_t*) B.v_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows v_q4"); dst += bytes;
+                }
+            }
+        } else {
+            for (const Block& B : blocks_) {
+                if ((!B.k_q4 && !B.h_k_q4) || n == 0) continue;
+                if (ring > 0) {
+                    std::memcpy(dst, (const uint8_t*) B.h_k_q4 + at, bytes); dst += bytes;
+                    std::memcpy(dst, (const uint8_t*) B.h_v_q4 + at, bytes); dst += bytes;
+                } else {
+                    ck(cudaMemcpy(dst, (const uint8_t*) B.k_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows k_q4"); dst += bytes;
+                    ck(cudaMemcpy(dst, (const uint8_t*) B.v_q4 + at, bytes, cudaMemcpyDeviceToHost), "save rows v_q4"); dst += bytes;
+                }
             }
         }
     } else if (opt_.kv_format == KvFmt::kQ8_0) {
@@ -3143,20 +3232,58 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
         const size_t q4_row = (size_t) nb * sizeof(block_q4_0);
         const size_t at = (size_t) first * q4_row, bytes = (size_t) n * q4_row;
         const size_t sk = (size_t) (first - from) * q4_row, all = (size_t) count * q4_row;
-        for (const Block& B : blocks_) {
-            if (!B.k_q4 && !B.h_k_q4) continue;
-            if (ring > 0) {
-                std::memcpy((uint8_t*) B.h_k_q4 + at, src + sk, bytes); src += all;
-                std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
-            } else {
-                ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
-                dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
-                                 B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+        // STRATA_KV_Q4_DIRECT: dense layers go into separate quants+scales planes; QSA layers stay packed.  The file
+        // layout is the same as non-direct-Q4: one packed block_q4_0 row per block for K then V.
+        if (q4_direct()) {
+            const size_t nb2 = (size_t) n_kv_ * (head_dim_ / 32), qrow = nb2 * 16, srow = nb2 * sizeof(uint16_t);
+            std::vector<uint8_t> q((size_t) n * qrow), s((size_t) n * srow);
+            const auto unpack = [&](void* quants, uint16_t* scales) {
+                kv_q4::unpack_rows(src + sk, (size_t) n, nb2, q.data(), reinterpret_cast<uint16_t*>(s.data()));
+                if (n > 0) {
+                    const size_t qoff = kv_q4::quants_off(first, nb2), soff = kv_q4::scales_off(first, nb2);
+                    ck(cudaMemcpy((uint8_t*) quants + qoff, q.data(), (size_t) n * qrow,
+                                  cudaMemcpyHostToDevice), "load rows q4 quants");
+                    ck(cudaMemcpy((uint8_t*) scales + soff, s.data(), (size_t) n * srow,
+                                  cudaMemcpyHostToDevice), "load rows q4 scales");
+                }
                 src += all;
-                ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
-                dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
-                                 B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
-                src += all;
+            };
+            for (const Block& B : blocks_) {
+                if (B.idx_block == 0 && B.k_codes) {
+                    unpack(B.k_codes, B.k_scales);
+                    unpack(B.v_codes, B.v_scales);
+                } else if (!B.k_q4 && !B.h_k_q4) {
+                    continue;
+                } else if (ring > 0) {
+                    std::memcpy((uint8_t*) B.h_k_q4 + at, src + sk, bytes); src += all;
+                    std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
+                } else {
+                    ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
+                    dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
+                                     B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                    src += all;
+                    ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
+                    dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
+                                     B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                    src += all;
+                }
+            }
+        } else {
+            for (const Block& B : blocks_) {
+                if ((!B.k_q4 && !B.h_k_q4) || n == 0) continue;
+                if (ring > 0) {
+                    std::memcpy((uint8_t*) B.h_k_q4 + at, src + sk, bytes); src += all;
+                    std::memcpy((uint8_t*) B.h_v_q4 + at, src + sk, bytes); src += all;
+                } else {
+                    ck(cudaMemcpy((uint8_t*) B.k_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows k_q4");
+                    dequant_q4_to_q8(B.k_q4 + (size_t) first * nb, B.k_codes + (size_t) first * kv_stride,
+                                     B.k_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                    src += all;
+                    ck(cudaMemcpy((uint8_t*) B.v_q4 + at, src + sk, bytes, cudaMemcpyHostToDevice), "load rows v_q4");
+                    dequant_q4_to_q8(B.v_q4 + (size_t) first * nb, B.v_codes + (size_t) first * kv_stride,
+                                     B.v_scales + (size_t) first * nb, kv_stride, (int) n, st_);
+                    src += all;
+                }
             }
         }
         if (ring == 0) ck(cudaStreamSynchronize(cs(st_)), "load rows q4 unpack");

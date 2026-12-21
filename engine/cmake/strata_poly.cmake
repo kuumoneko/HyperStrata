@@ -171,7 +171,32 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
     target_link_libraries(poly_fattn_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
     add_test(NAME poly_fattn_test COMMAND poly_fattn_test)
     set_tests_properties(poly_fattn_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    # GPU kernel test for direct-Q4: split-plane store_q4 pack parity vs packed block_q4_0, and direct Q4 read
+    # (attend with Kvq4) matches dequantized Q8 read (dequant_q4_to_q8 then attend with Kvq8).
+    # Not gated on STRATA_BUILD_TESTS: build on demand with --target poly_kv_q4_direct_test.
+    add_executable(poly_kv_q4_direct_test src/poly/kv_q4_direct_test.cu src/poly/kernels.cu)
+    target_include_directories(poly_kv_q4_direct_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_compile_definitions(poly_kv_q4_direct_test PRIVATE STRATA_POLY_OWN=1)
+    set_source_files_properties(src/poly/fattn.cu PROPERTIES COMPILE_OPTIONS --use_fast_math)
+    find_package(Threads REQUIRED)
+    target_link_libraries(poly_kv_q4_direct_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
+    add_test(NAME poly_kv_q4_direct_test COMMAND poly_kv_q4_direct_test)
+    set_tests_properties(poly_kv_q4_direct_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
   endif()
+
+  # Host-only unit test for direct-Q4: gate, layer selection, row sizes, pack/unpack layout.
+  # Not gated on STRATA_ENABLE_CUDA: available on CPU-only builds too.
+  add_executable(poly_qwen4_kv_q4_direct_test src/poly/qwen4_kv_q4_direct_test.cpp)
+  target_include_directories(poly_qwen4_kv_q4_direct_test PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_qwen4_kv_q4_direct_test PRIVATE Threads::Threads)
+  add_test(NAME poly_qwen4_kv_q4_direct_test COMMAND poly_qwen4_kv_q4_direct_test)
 
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant

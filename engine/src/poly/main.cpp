@@ -2667,17 +2667,6 @@ int main(int argc, char** argv) {
         else {
             std::fprintf(stderr, "strata-poly: --kv-q4-direct is not available on Metal; ignored\n");
         }
-#else
-        else {
-            try {
-                strata::GgufFile file(o.model);
-                const strata::MetaValue* arch = file.get("general.architecture");
-                if (arch && arch->s == "qwen4exp")
-                    std::fprintf(stderr, "strata-poly: --kv-q4-direct is currently Qwen35-only; ignored for qwen4exp\n");
-            } catch (...) {
-                // Engine::open() reports a missing or unreadable model
-            }
-        }
 #endif
     }
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
