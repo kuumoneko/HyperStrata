@@ -1424,6 +1424,7 @@ protected:
     void* up_ = nullptr;                          ///< the stream of the uploads that start before the routing
     void* ev_ahead_ = nullptr;                    ///< marks the last of them
     void* ev_free_ = nullptr;                     ///< marks a layer's last read of the staging buffer
+    void* ev_wddm_kick_ = nullptr;                ///< polled via cudaEventQuery during Windows WDDM waits
     void* ev_slot_free_[2] = {};                  ///< stage_ring: marks the last read of each half of the buffer
     void* ev_slot_ready_[2] = {};                 ///< stage_ring: marks the copy that filled each half
     size_t ring_stride_ = 0, ring_for_ = 0;       ///< stage_ring: a half's bytes, for the stage_bytes_ they were made for

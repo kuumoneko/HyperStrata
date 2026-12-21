@@ -898,7 +898,10 @@ size_t ram_available(bool* own = nullptr) {
 #elif defined(_WIN32)
     MEMORYSTATUSEX st{};
     st.dwLength = sizeof(st);
-    return GlobalMemoryStatusEx(&st) ? (size_t) st.ullAvailPhys : 0;
+    if (!GlobalMemoryStatusEx(&st)) return 0;
+    uint64_t avail = st.ullAvailPhys;
+    if (st.ullAvailPageFile > 0 && st.ullAvailPageFile < avail) avail = st.ullAvailPageFile;
+    return (size_t) avail;
 #else
     size_t kb = 0;
     if (FILE* f = std::fopen("/proc/meminfo", "r")) {
@@ -1007,7 +1010,7 @@ Engine::~Engine() {
     for (unsigned long long h : vpool_) cuMemRelease(h);   // the pool goes back to the card with the engine
     vpool_.clear();
     for (void* p : host_allocs_) cudaFreeHost(p);
-    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
+    for (void* e : {ev_stage_[0], ev_stage_[1], ev_ahead_, ev_free_, ev_wddm_kick_, ev_slot_free_[0], ev_slot_free_[1], ev_slot_ready_[0],
                     ev_slot_ready_[1], ev_in_[0], ev_in_[1], ev_out_[0], ev_out_[1], ev_hr_, ev_saved_, ev_bell_})
         if (e) cudaEventDestroy((cudaEvent_t) e);
     for (void* e : swap_pin_ev_)
@@ -2216,8 +2219,28 @@ void Engine::settle_swaps() {
         std::lock_guard<std::mutex> l(swap_m_);
         return !swap_error_.empty();
     };
-    for (int j = 0; j < n_swap_; ++j)
-        while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) std::this_thread::yield();
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        const bool kick_armed = ev_wddm_kick_ != nullptr && st_ != nullptr;
+        if (kick_armed) ck(cudaEventRecord((cudaEvent_t) ev_wddm_kick_, cs(st_)), "WDDM expert upload wait");
+        auto last_kick = std::chrono::steady_clock::now();
+#endif
+        for (int j = 0; j < n_swap_; ++j)
+            while (swap_[(size_t) j].at.load() == Swap::kAsked && !failed()) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+                if (kick_armed) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - last_kick >= std::chrono::milliseconds(4)) {
+                        last_kick = now;
+                        const cudaError_t q = cudaEventQuery((cudaEvent_t) ev_wddm_kick_);
+                        if (q != cudaSuccess && q != cudaErrorNotReady) ck(q, "WDDM expert upload wait");
+                    }
+                } else {
+                    std::this_thread::yield();
+                }
+#else
+                std::this_thread::yield();
+#endif
+            }
     if (failed()) throw std::runtime_error("expert upload: " + swap_error_);
     ck(cudaStreamSynchronize(cs(swap_st_)), "expert upload");
     follow(0);
@@ -4950,7 +4973,13 @@ void Engine::alloc() {
         zero_vram(d_use_, layers_.size() * (size_t) n_expert_ * sizeof(int32_t));
         // the doorbell (bell_on()): every layer's experts by picks on the card, or none of them; STRATA_POLY_BELL=0: none
         const char* bell_env = std::getenv("STRATA_POLY_BELL");
-        bool bell = bells() && !split_ && !(bell_env && bell_env[0] == '0');
+        const char* lb_env = std::getenv("CUDA_LAUNCH_BLOCKING");
+        const bool launch_blocking = lb_env && *lb_env && std::strcmp(lb_env, "0") != 0;
+        if (launch_blocking && bells() && !(bell_env && bell_env[0] == '0')) {
+            std::fprintf(stderr,
+                         "strata-poly: CUDA_LAUNCH_BLOCKING is set; disabling GPU doorbell to avoid launch deadlock\n");
+        }
+        bool bell = bells() && !split_ && !(bell_env && bell_env[0] == '0') && !launch_blocking;
         size_t most = 0;
         for (int il = 0; il < n_layer_ && bell; ++il) {
             const Layer& L = layers_[(size_t) il];
@@ -5040,7 +5069,7 @@ void Engine::alloc() {
         if (!opt_.metal_balanced)
 #endif
             ensure_stage();
-        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_slot_free_[0], &ev_slot_free_[1],
+        for (void** e : {&ev_stage_[0], &ev_stage_[1], &ev_ahead_, &ev_free_, &ev_wddm_kick_, &ev_slot_free_[0], &ev_slot_free_[1],
                          &ev_slot_ready_[0], &ev_slot_ready_[1]}) {
             cudaEvent_t ev = nullptr;
             ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "cudaEventCreate");
@@ -5536,6 +5565,7 @@ size_t Engine::shrink_host_ram() {
             for (int e = 0; e < n_expert_; ++e) {
                 const size_t x = il * ne + (size_t) e;
                 if (L.slot[(size_t) e] || !kept_[x]) continue;
+                if (mirror((int) il, e)) continue;
                 if (locks_ready && !locked_.empty() && locked_[x]) continue;
                 if (has_cold_lut((int) il, e)) continue;
                 expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
@@ -5553,6 +5583,7 @@ size_t Engine::shrink_host_ram() {
             for (int e = 0; e < n_expert_; ++e) {
                 const size_t x = il * ne + (size_t) e;
                 if (L.slot[(size_t) e]) continue;
+                if (mirror((int) il, e)) continue;
                 if (locks_ready && !locked_.empty() && locked_[x]) continue;
                 if (has_cold_lut((int) il, e)) continue;
                 expert_bytes(L, e, e + 1, [&](const uint8_t* p, size_t n) {
@@ -7445,6 +7476,7 @@ bool Engine::bell_on(int n) const {
     (void) n;
     return false;
 #else
+    if (const char* lb = std::getenv("CUDA_LAUNCH_BLOCKING"); lb && *lb && std::strcmp(lb, "0") != 0) return false;
     return (n == 1 || (ecard_ && n >= 1 && n <= kCpuRows)) && n * n_used_ <= kBellJobs && h_bell_ && !all_cached() &&
            !card_far_ && (!pool_ || ecard_) && !split_ && !block_pass_ && !opt_.dump &&
            (opt_.cache_bias <= 0.f || (card_cache_bias() && cache_b_));

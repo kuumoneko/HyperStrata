@@ -211,5 +211,24 @@ if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   set_tests_properties(poly_qwen4_lm_head_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 
+# Host-only unit tests (no GPU): the Windows WDDM runtime margin policy and periodic-kick wait helper (P0.1),
+# and the cold-expert swap-churn warmup guard in Guesses::end (P0.7).
+if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS)
+  add_executable(poly_wddm_runtime_floor_test src/poly/wddm_runtime_floor_test.cpp)
+  target_include_directories(poly_wddm_runtime_floor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_wddm_runtime_floor_test PRIVATE Threads::Threads)
+  add_test(NAME poly_wddm_runtime_floor_test COMMAND poly_wddm_runtime_floor_test)
+
+  if(TARGET strata_spec)
+    add_executable(poly_guesses_test src/poly/guesses_test.cpp)
+    target_include_directories(poly_guesses_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_link_libraries(poly_guesses_test PRIVATE strata_spec)
+    add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
+  endif()
+endif()
+
 message(STATUS "strata_poly(): done")
 endmacro()
