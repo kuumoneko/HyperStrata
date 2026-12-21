@@ -190,12 +190,13 @@ private:
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
     }
     /// The attention reads Q8_0 codes: a q8_0 cache, or a q4_0 one whose rows are dequantized to them. A q4_0 cache
-    /// read directly as Q4_0 (q4_direct()) has no codes. Per-layer: dense layers use direct when enabled.
+    /// read directly as Q4_0 (q4_direct()) has no codes. Per-layer: attention layers use direct when enabled.
     bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || (opt_.kv_format == KvFmt::kQ4_0 && !q4_direct()); }
     bool codes_read(const Block& B) const { return opt_.kv_format == KvFmt::kQ8_0 || (opt_.kv_format == KvFmt::kQ4_0 && !q4_direct(B)); }
     /// --kv q4_0 stored as separate quants+scales and read as Q4_0: STRATA_KV_Q4_DIRECT=1, no ring, no BasinKV.
     bool q4_direct() const { return kv_q4_direct_; }
-    bool q4_direct(const Block& B) const { return kv_q4_direct_ && B.idx_block == 0; }
+    /// Direct Q4 applies to every attention layer, QSA layers (idx_block != 0) included; the indexer pool stays packed.
+    bool q4_direct(const Block& B) const { (void) B; return kv_q4_direct_; }
     void set_q4_direct();
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }

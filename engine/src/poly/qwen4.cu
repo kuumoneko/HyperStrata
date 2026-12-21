@@ -997,11 +997,11 @@ q4_qsa_topk_kernel(const float* __restrict__ score, int score_stride,
     if (tid == 0) sel_count[qi] = top_blocks * idx_block + n_tail;
 }
 
-// Sparse GQA KV loaders (FP16 or Q8_0).
-template <bool IS_Q8>
-__device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t row, int kvh, int n_kv,
+// Sparse GQA KV loaders (FP16, Q8_0 or direct Q4_0).
+template <int MODE>
+__device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, Kvq4 kq4, size_t row, int kvh, int n_kv,
                                         int dim, int d0, float* out8) {
-    if constexpr (IS_Q8) {
+    if constexpr (MODE == 1) {
         const size_t cs = kq8.rs ? kq8.rs : (size_t) n_kv * dim;
         const size_t ss = cs >> 5;
         const int8_t* cp = kq8.codes + row * cs + (size_t) kvh * dim + d0;
@@ -1010,6 +1010,18 @@ __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t r
         const int8_t* b = reinterpret_cast<const int8_t*>(&raw);
 #pragma unroll
         for (int j = 0; j < 8; ++j) out8[j] = float(b[j]) * sc;
+    } else if constexpr (MODE == 2) {
+        const size_t rs = kq4.rs ? kq4.rs : (size_t) n_kv * dim;
+        const size_t ss = rs >> 5;
+        const int blk = d0 >> 5, p = d0 & 31;
+        const uint8_t* qp = kq4.quants + row * (rs >> 1) + (size_t) kvh * (dim >> 1) + (size_t) blk * 16 + (p & 15);
+        const float sc =
+            __half2float(__ushort_as_half(kq4.scales[row * ss + (size_t) kvh * (dim >> 5) + blk]));
+        const uint2 raw = *reinterpret_cast<const uint2*>(qp);
+        const uint8_t* b = reinterpret_cast<const uint8_t*>(&raw);
+        const bool hi = p >= 16;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) out8[j] = float((hi ? (b[j] >> 4) : (b[j] & 0xF)) - 8) * sc;
     } else {
         const uint16_t* kp = keys + row * (size_t) (n_kv * dim) + (size_t) kvh * dim + d0;
         const uint4 raw = *reinterpret_cast<const uint4*>(kp);
@@ -1023,25 +1035,34 @@ __device__ __forceinline__ void load_k8(const uint16_t* keys, Kvq8 kq8, size_t r
     }
 }
 
-template <bool IS_Q8>
-__device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, size_t row, int kvh, int n_kv,
+template <int MODE>
+__device__ __forceinline__ float load_v1(const uint16_t* vals, Kvq8 vq8, Kvq4 vq4, size_t row, int kvh, int n_kv,
                                          int dim, int d) {
-    if constexpr (IS_Q8) {
+    if constexpr (MODE == 1) {
         const size_t cs = vq8.rs ? vq8.rs : (size_t) n_kv * dim;
         const size_t ss = cs >> 5;
         const int8_t code = vq8.codes[row * cs + (size_t) kvh * dim + d];
         const float sc = __half2float(__ushort_as_half(vq8.scales[row * ss + (size_t) kvh * (dim >> 5) + (d >> 5)]));
         return float(code) * sc;
+    } else if constexpr (MODE == 2) {
+        const size_t rs = vq4.rs ? vq4.rs : (size_t) n_kv * dim;
+        const size_t ss = rs >> 5;
+        const int blk = d >> 5, p = d & 31;
+        const uint8_t byte =
+            vq4.quants[row * (rs >> 1) + (size_t) kvh * (dim >> 1) + (size_t) blk * 16 + (p & 15)];
+        const float sc =
+            __half2float(__ushort_as_half(vq4.scales[row * ss + (size_t) kvh * (dim >> 5) + blk]));
+        return float(((p < 16) ? (byte & 0xF) : (byte >> 4)) - 8) * sc;
     } else {
         return __half2float(__ushort_as_half(vals[row * (size_t) (n_kv * dim) + (size_t) kvh * dim + d]));
     }
 }
 
 // Split-K chunked sparse GQA decode kernel: grid = (n_chunks, n_kv, rows), block = 256.
-template <bool IS_Q8, int G_MAX>
+template <int MODE, int G_MAX>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
-                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
+                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8, Kvq4 kq4, Kvq4 vq4,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
                            float* __restrict__ part_acc, float* __restrict__ part_m, float* __restrict__ part_l,
                            int n_chunks, int dim, int n_head, int n_kv, float scale, int ring) {
@@ -1089,7 +1110,7 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
         for (int h = 0; h < G_MAX; ++h) dot[h] = 0.0f;
         for (int d0 = lane * 8; d0 < dim; d0 += 256) {
             float k8[8];
-            load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+            load_k8<MODE>(keys, kq8, kq4, row, kvh, n_kv, dim, d0, k8);
             for (int h = 0; h < G; ++h) {
                 const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
                 const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
@@ -1127,7 +1148,7 @@ q4_qsa_attend_split_kernel(const float* __restrict__ q, const uint16_t* __restri
 #pragma unroll
         for (int h = 0; h < G_MAX; ++h) acc[h] = 0.0f;
         for (int c = 0; c < n_here; ++c) {
-            const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+            const float v = load_v1<MODE>(vals, vq8, vq4, (size_t) scell[c], kvh, n_kv, dim, tid);
             if ((G & 3) == 0) {
                 const float4* p4 = reinterpret_cast<const float4*>(&spt[c][0]);
 #pragma unroll
@@ -1181,10 +1202,10 @@ q4_qsa_merge_kernel(const float* __restrict__ part_acc, const float* __restrict_
 }
 
 // Single-pass batched sparse GQA kernel for prefill (rows > 16): grid = (n_kv, rows), block = 256.
-template <bool IS_Q8, int G_MAX>
+template <int MODE, int G_MAX>
 __global__ void __launch_bounds__(256)
 q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restrict__ keys,
-                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8,
+                           const uint16_t* __restrict__ vals, Kvq8 kq8, Kvq8 vq8, Kvq4 kq4, Kvq4 vq4,
                            const int32_t* __restrict__ sel_ids, int sel_cap, const int32_t* __restrict__ sel_count,
                            float* __restrict__ out, int dim, int n_head, int n_kv, float scale, int ring) {
     __shared__ __align__(16) float sq[G_MAX][256];
@@ -1232,7 +1253,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
             for (int h = 0; h < G_MAX; ++h) dot[h] = 0.0f;
             for (int d0 = lane * 8; d0 < dim; d0 += 256) {
                 float k8[8];
-                load_k8<IS_Q8>(keys, kq8, row, kvh, n_kv, dim, d0, k8);
+                load_k8<MODE>(keys, kq8, kq4, row, kvh, n_kv, dim, d0, k8);
                 for (int h = 0; h < G; ++h) {
                     const float4 qa = *reinterpret_cast<const float4*>(&sq[h][d0]);
                     const float4 qb = *reinterpret_cast<const float4*>(&sq[h][d0 + 4]);
@@ -1270,7 +1291,7 @@ q4_qsa_attend_batch_kernel(const float* __restrict__ q, const uint16_t* __restri
         if (tid < dim) {
             for (int h = 0; h < G; ++h) acc[h] *= s_alpha[h];
             for (int c = 0; c < n_here; ++c) {
-                const float v = load_v1<IS_Q8>(vals, vq8, (size_t) scell[c], kvh, n_kv, dim, tid);
+                const float v = load_v1<MODE>(vals, vq8, vq4, (size_t) scell[c], kvh, n_kv, dim, tid);
                 for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
             }
         }
@@ -3286,12 +3307,17 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream) {
+                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                   Kvq4 kq4, Kvq4 vq4) {
     if (rows <= 0) return;
     const int G = n_head / n_kv;
     if (dim <= 0 || dim > 256 || (dim % 32) != 0 || G < 1 || G > 16 || n_head % n_kv != 0)
         throw std::invalid_argument("q4_qsa_attend: unsupported head geometry");
+    if ((kq8.codes && kq4.quants) || (vq8.codes && vq4.quants))
+        throw std::invalid_argument("q4_qsa_attend: a cache is q8 or q4, never both");
     const bool is_q8 = (kq8.codes != nullptr && vq8.codes != nullptr);
+    const bool is_q4 = (kq4.quants != nullptr && kq4.scales != nullptr && vq4.quants != nullptr &&
+                        vq4.scales != nullptr);
     const int n_chunks = (sel_cap + kQsaChunk - 1) / kQsaChunk;
     const size_t acc_floats = (size_t) rows * n_head * n_chunks * dim;
     const size_t ml_floats = (size_t) rows * n_head * n_chunks;
@@ -3302,46 +3328,64 @@ void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, K
         float* part_m = part_buf + acc_floats;
         float* part_l = part_m + ml_floats;
         const dim3 blocks(n_chunks, n_kv, rows);
-        if (is_q8) {
+        if (is_q4) {
             if (G <= 8)
-                q4_qsa_attend_split_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_split_kernel<2, 8><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, Kvq8{}, Kvq8{}, kq4, vq4, sel_ids, sel_cap, sel_count,
                     part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
             else
-                q4_qsa_attend_split_kernel<true, 16><<<blocks, 256, 0, cs(stream)>>>(
-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_split_kernel<2, 16><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, Kvq8{}, Kvq8{}, kq4, vq4, sel_ids, sel_cap, sel_count,
+                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
+        } else if (is_q8) {
+            if (G <= 8)
+                q4_qsa_attend_split_kernel<1, 8><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
+                    part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
+            else
+                q4_qsa_attend_split_kernel<1, 16><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
                     part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
         } else {
             if (G <= 8)
-                q4_qsa_attend_split_kernel<false, 8><<<blocks, 256, 0, cs(stream)>>>(
-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_split_kernel<0, 8><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
                     part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
             else
-                q4_qsa_attend_split_kernel<false, 16><<<blocks, 256, 0, cs(stream)>>>(
-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_split_kernel<0, 16><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
                     part_acc, part_m, part_l, n_chunks, dim, n_head, n_kv, scale, ring);
         }
         q4_qsa_merge_kernel<<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
             part_acc, part_m, part_l, out, n_chunks, dim, n_head);
     } else {
         const dim3 blocks(n_kv, rows);
-        if (is_q8) {
+        if (is_q4) {
             if (G <= 8)
-                q4_qsa_attend_batch_kernel<true, 8><<<blocks, 256, 0, cs(stream)>>>(
-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_batch_kernel<2, 8><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, Kvq8{}, Kvq8{}, kq4, vq4, sel_ids, sel_cap, sel_count,
                     out, dim, n_head, n_kv, scale, ring);
             else
-                q4_qsa_attend_batch_kernel<true, 16><<<blocks, 256, 0, cs(stream)>>>(
-                    q, nullptr, nullptr, kq8, vq8, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_batch_kernel<2, 16><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, Kvq8{}, Kvq8{}, kq4, vq4, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+        } else if (is_q8) {
+            if (G <= 8)
+                q4_qsa_attend_batch_kernel<1, 8><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
+                    out, dim, n_head, n_kv, scale, ring);
+            else
+                q4_qsa_attend_batch_kernel<1, 16><<<blocks, 256, 0, cs(stream)>>>(
+                    q, nullptr, nullptr, kq8, vq8, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
                     out, dim, n_head, n_kv, scale, ring);
         } else {
             if (G <= 8)
-                q4_qsa_attend_batch_kernel<false, 8><<<blocks, 256, 0, cs(stream)>>>(
-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_batch_kernel<0, 8><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
                     out, dim, n_head, n_kv, scale, ring);
             else
-                q4_qsa_attend_batch_kernel<false, 16><<<blocks, 256, 0, cs(stream)>>>(
-                    q, keys, vals, Kvq8{}, Kvq8{}, sel_ids, sel_cap, sel_count,
+                q4_qsa_attend_batch_kernel<0, 16><<<blocks, 256, 0, cs(stream)>>>(
+                    q, keys, vals, Kvq8{}, Kvq8{}, Kvq4{}, Kvq4{}, sel_ids, sel_cap, sel_count,
                     out, dim, n_head, n_kv, scale, ring);
         }
     }

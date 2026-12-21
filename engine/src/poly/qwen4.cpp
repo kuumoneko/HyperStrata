@@ -2345,7 +2345,7 @@ void Qwen4::attn(Block& B, int il, int64_t pos, int n) {
                         top_blocks, B.idx_block, pos + off, m, st_, at);
             q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                          attn_scale_, 0, st_);
+                          attn_scale_, 0, st_, kq4, vq4);
         }
     } else if (n >= kStageRows) {
         uint16_t* kw = (q8 || q4d) ? (uint16_t*) q8w_ : nullptr;
@@ -2512,7 +2512,7 @@ void Qwen4::attn_rows(Block& B, int il, int n) {
                         qsa_top_blocks(B.idx_block), B.idx_block, r.pos, m, st_, ai);
             q4_qsa_attend(q_ + (size_t) i * hq, kc, vc, kq, vq, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                           att_ + (size_t) i * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
-                          attn_scale_, 0, st_);
+                          attn_scale_, 0, st_, kq4r, vq4r);
         } else if (!(fdec_ && r.pos >= fdec_from_ &&
                       (q4d ? fdec_q4(q_ + (size_t) i * hq, kq4r, vq4r, r.pos, m, ai, sized, att_ + (size_t) i * hq,
                                       head_dim_, n_head_, n_kv_, attn_scale_, score_, score_floats_, st_)
@@ -3128,9 +3128,10 @@ void Qwen4::save_card_rows(int64_t first, int64_t n, uint8_t* dst) {
                     kv_q4::pack_row(q.data() + (size_t) r * qrow, reinterpret_cast<const uint16_t*>(s.data()) + (size_t) r * nb, nb, dst + r * prow);
             };
             for (const Block& B : blocks_) {
-                if (B.idx_block == 0 && B.k_codes) {
+                if (q4_direct(B)) {
                     pack(B.k_codes, B.k_scales);
                     pack(B.v_codes, B.v_scales);
+                    dst += 2 * n * nb * 18;
                 } else if (!B.k_q4 && !B.h_k_q4) {
                     continue;
                 } else if (ring > 0) {
@@ -3249,7 +3250,7 @@ void Qwen4::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int6
                 src += all;
             };
             for (const Block& B : blocks_) {
-                if (B.idx_block == 0 && B.k_codes) {
+                if (q4_direct(B)) {
                     unpack(B.k_codes, B.k_scales);
                     unpack(B.v_codes, B.v_scales);
                 } else if (!B.k_q4 && !B.h_k_q4) {

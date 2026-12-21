@@ -119,7 +119,8 @@ void q4_qsa_topk(const float* score, int score_stride, int32_t* sel_ids, int sel
 void q4_qsa_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,
                    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                    float* out, float* part_buf, size_t part_floats,
-                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream);
+                   int dim, int n_head, int n_kv, int rows, float scale, int ring, void* stream,
+                   Kvq4 kq4 = {}, Kvq4 vq4 = {});
 
 // ---- 4. MTP (blk.40) Input Fusion ----
 

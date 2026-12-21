@@ -46,7 +46,7 @@ void test_gate() {
 
 void test_layer() {
     check(layer(true, 0), "dense layer is direct");
-    check(!layer(true, 4), "QSA layer stays packed");
+    check(layer(true, 4), "QSA layer is direct");
     check(!layer(false, 0) && !layer(false, 4), "off means no layer is direct");
 }
 
@@ -81,6 +81,37 @@ void test_pack_layout() {
     unpack_rows(packed.data(), rows, nb, q2.data(), s2.data());
     check(q == q2, "round-trip quants");
     check(s == s2, "round-trip scales");
+}
+
+void test_pack_layers_dst() {
+    // Multi-row, multi-layer pack: each pack_layer_rows() call advances dst by rows * nb * 18 bytes (K then V per
+    // layer), matching card_row_bytes() and load_card_rows().  A missed advance would overwrite the previous plane.
+    const size_t rows = 3, nb = 2, prow = nb * 18, qrow = nb * 16, srow = nb * 2;
+    const size_t layers = 2, per_layer = 2 * rows * prow, total = layers * per_layer;
+    std::vector<uint8_t> q(rows * qrow), s(rows * srow);
+    for (size_t r = 0; r < rows; ++r)
+        for (size_t b = 0; b < nb; ++b) {
+            q[r * qrow + b * 16] = (uint8_t) (0x10 + r * nb + b);
+            s[r * srow + b * 2] = (uint8_t) (0x20 + r * nb + b);
+        }
+    std::vector<uint8_t> out(total + 16, 0xEE);
+    uint8_t* dst = out.data();
+    for (size_t l = 0; l < layers; ++l) {
+        dst = pack_layer_rows(q.data(), reinterpret_cast<const uint16_t*>(s.data()), rows, nb, dst);
+        dst = pack_layer_rows(q.data(), reinterpret_cast<const uint16_t*>(s.data()), rows, nb, dst);
+    }
+    check_eq((size_t) (dst - out.data()), total, "multi-layer pack advances dst by rows * nb * 18 per plane");
+    for (size_t l = 0; l < layers; ++l)
+        for (size_t kv = 0; kv < 2; ++kv) {
+            const uint8_t* plane = out.data() + (l * 2 + kv) * rows * prow;
+            for (size_t r = 0; r < rows; ++r)
+                for (size_t b = 0; b < nb; ++b) {
+                    const uint8_t* blk = plane + (r * nb + b) * 18;
+                    check(blk[0] == s[r * srow + b * 2] && blk[1] == s[r * srow + b * 2 + 1], "layer plane scale bytes");
+                    check(blk[2] == q[r * qrow + b * 16], "layer plane quant bytes");
+                }
+        }
+    for (size_t i = total; i < out.size(); ++i) check(out[i] == 0xEE, "sentinel after last layer untouched");
 }
 
 void test_offsets() {
@@ -118,6 +149,7 @@ int main() {
     test_layer();
     test_sizes();
     test_pack_layout();
+    test_pack_layers_dst();
     test_offsets();
     test_window();
     test_nibble();

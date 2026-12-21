@@ -11,7 +11,8 @@
 namespace strata::poly { namespace kv_q4 {
 
 inline bool gate(bool requested, bool is_q4_0, int ring, bool basinkv) { return requested && is_q4_0 && ring == 0 && !basinkv; }
-inline bool layer(bool direct, int idx_block) { return direct && idx_block == 0; }
+/// Every attention layer (dense and QSA) can use direct Q4 when the gate is on: the indexer pool is separate.
+inline bool layer(bool direct, int idx_block) { (void) idx_block; return direct; }
 constexpr size_t nb_of(int n_kv, int head_dim) { return (size_t) n_kv * (head_dim >> 5); }
 constexpr size_t quants_row(int n_kv, int head_dim) { return nb_of(n_kv, head_dim) * 16; }
 constexpr size_t scales_row(int n_kv, int head_dim) { return nb_of(n_kv, head_dim) * sizeof(uint16_t); }
@@ -34,6 +35,13 @@ inline void pack_rows(const uint8_t* quants, const uint16_t* scales, size_t rows
 }
 inline void unpack_rows(const uint8_t* src, size_t rows, size_t nb, uint8_t* quants, uint16_t* scales) {
     for (size_t r = 0; r < rows; ++r) unpack_row(src + r * nb * 18, nb, quants + r * nb * 16, scales + r * nb);
+}
+/// Pack one layer's K or V split planes (rows of nb blocks) into the file's packed block_q4_0 layout and return the
+/// destination after those rows, so callers can pack several layers back to back without overwriting earlier rows.
+inline uint8_t* pack_layer_rows(const uint8_t* quants, const uint16_t* scales, size_t rows, size_t nb,
+                                uint8_t* dst) {
+    pack_rows(quants, scales, rows, nb, dst);
+    return dst + rows * nb * 18;
 }
 
 // A card's K then V rows: the window [first, first + n) of a `count` saved rows.  sk and all as load_card_rows()
