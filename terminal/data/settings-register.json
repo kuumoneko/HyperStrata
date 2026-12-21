@@ -20167,6 +20167,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_Q4_DIRECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/qwen35.cpp",
+     "line": 402,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e864dad7e8",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "e864dad7e8",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "poly",
+   "note": "Qwen35 Q4_0 direct cache reads: requires --kv q4_0; ignored with --kv-resident (ring), --basinkv, Metal, and qwen4exp.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_REG",
    "backends": [
     "cuda-hip"

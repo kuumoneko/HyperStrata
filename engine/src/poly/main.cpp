@@ -51,6 +51,7 @@
 #endif
 
 #include "strata/core/vision_shm.hpp"
+#include "strata/artifact/gguf_reader.hpp"
 
 #ifndef STRATA_VERSION
 #define STRATA_VERSION "dev"
@@ -791,9 +792,11 @@ struct Session {
                 // block guesses, each guess from the one before, while a guess more pays (Guesses).
                 const bool blocks = engine.drafts() && room && !(k == widest - 1 && policy.lookup_rate(match) >= 0.9);
                 const bool ask = guesses.begin(blocks, policy, engine.guesses_at_once());
+                const int64_t round_swaps0 = engine.stats().swapped_experts;
                 // the round's time, as the policy counts it: a window of `in` tokens wrote n of them
                 const auto count = [&](int in, int n, bool fused = false) {
-                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused);
+                    const bool warmup = engine.stats().swapped_experts > round_swaps0;
+                    return guesses.end(in, n, ms_since(round), engine.took_record(), fused, warmup);
                 };
                 const bool have_prefetched =
                     prefetched_draft && prefetched_anchor == t && prefetched_pos == engine.pos() && engine.fused_draft_ready();
@@ -2312,6 +2315,8 @@ void usage() {
 #if defined(STRATA_GPU_METAL)
                  "                         Metal default: q8_0 for a compatible Qwen35MoE geometry, else fp16\n"
 #endif
+                 "  --kv-q4-direct         store K/V in Q4_0 directly (no repack to Q8_0); requires --kv q4_0,\n"
+                 "                         Qwen35 models only; ignored with ring, BasinKV, or Metal\n"
                  "  --expert-swaps N       while an answer is written, up to N experts it keeps using are on their way\n"
                  "                         into VRAM, in place of cached ones it uses less (default 64;\n"
                  "                         up to 256; 0 = the cache stays as it was loaded)\n"
@@ -2648,6 +2653,32 @@ int main(int argc, char** argv) {
     if (o.batch > 0 && o.kv_resident > 0) {
         std::fprintf(stderr, "strata-poly: --batch takes precedence over --kv-resident (caches resident in VRAM)\n");
         o.kv_resident = 0;
+    }
+    if (o.kv_q4_direct) {
+        const bool ring = o.kv_resident > 0 && o.kv_resident < o.max_context;
+        if (o.kv_format != KvFmt::kQ4_0) {
+            std::fprintf(stderr, "strata-poly: --kv-q4-direct requires --kv q4_0; ignored\n");
+        } else if (ring) {
+            std::fprintf(stderr, "strata-poly: --kv-q4-direct is ignored with --kv-resident (ring cache)\n");
+        } else if (o.basinkv) {
+            std::fprintf(stderr, "strata-poly: --kv-q4-direct is ignored with --basinkv\n");
+        }
+#if defined(STRATA_GPU_METAL)
+        else {
+            std::fprintf(stderr, "strata-poly: --kv-q4-direct is not available on Metal; ignored\n");
+        }
+#else
+        else {
+            try {
+                strata::GgufFile file(o.model);
+                const strata::MetaValue* arch = file.get("general.architecture");
+                if (arch && arch->s == "qwen4exp")
+                    std::fprintf(stderr, "strata-poly: --kv-q4-direct is currently Qwen35-only; ignored for qwen4exp\n");
+            } catch (...) {
+                // Engine::open() reports a missing or unreadable model
+            }
+        }
+#endif
     }
     // over --tail-skip, as Strata's engine reads it: =0 turns a model's default off
     if (const char* v = std::getenv("STRATA_ROUTE_TAIL_SKIP")) o.tail_skip = std::atoi(v);
