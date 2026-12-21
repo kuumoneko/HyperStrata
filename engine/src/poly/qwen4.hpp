@@ -189,7 +189,15 @@ private:
         const int r = kv_ring();
         return r > 0 ? (r < kKvStageRows ? r : kKvStageRows) : 0;
     }
-    bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || opt_.kv_format == KvFmt::kQ4_0; }
+    /// The attention reads Q8_0 codes: a q8_0 cache, or a q4_0 one whose rows are dequantized to them. A q4_0 cache
+    /// read directly as Q4_0 (q4_direct()) has no codes. Per-layer: attention layers use direct when enabled.
+    bool codes_read() const { return opt_.kv_format == KvFmt::kQ8_0 || (opt_.kv_format == KvFmt::kQ4_0 && !q4_direct()); }
+    bool codes_read(const Block& B) const { return opt_.kv_format == KvFmt::kQ8_0 || (opt_.kv_format == KvFmt::kQ4_0 && !q4_direct(B)); }
+    /// --kv q4_0 stored as separate quants+scales and read as Q4_0: STRATA_KV_Q4_DIRECT=1, no ring, no BasinKV.
+    bool q4_direct() const { return kv_q4_direct_; }
+    /// Direct Q4 applies to every attention layer, QSA layers (idx_block != 0) included; the indexer pool stays packed.
+    bool q4_direct(const Block& B) const { (void) B; return kv_q4_direct_; }
+    void set_q4_direct();
     int qsa_top_blocks(int idx_block) const { return idx_block > 0 ? idx_top_k_ / idx_block : 0; }
     int qsa_dense_limit(int idx_block) const { return idx_block > 0 ? (qsa_top_blocks(idx_block) + 1) * idx_block - 1 : 0; }
 
@@ -254,7 +262,8 @@ private:
     // GDN geometry
     int s_dim_ = 0, k_heads_ = 0, v_heads_ = 0, d_inner_ = 0, conv_dim_ = 0;
     int n_gdn_ = 0, n_attn_ = 0, n_qsa_ = 0;
-    size_t kv_rs_ = 0;
+    size_t kv_rs_ = 0;   ///< q8_0 on CUDA: the codes of every attention layer's key and value a row (Kvq8::rs)
+    bool kv_q4_direct_ = false;   ///< STRATA_KV_Q4_DIRECT: read q4_0 as Q4_0 instead of dequantizing to Q8 codes
     size_t extra_bytes_ = 0;
     size_t ple_extra_off_ = 0;
     GdnMmaControl gdn_mma_;
