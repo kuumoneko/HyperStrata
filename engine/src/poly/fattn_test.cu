@@ -231,8 +231,7 @@ int decode_main() {
     }
     uint16_t *kh = upload(kf), *vh = upload(vf);
     bool f16 = false, q4 = false;
-    const Cache* KC = &K;
-    const Cache* VC = &V;
+    const Cache* KC = &K, * VC = &V;
     float* dq = upload(q);
     float *score, *out;
     long long* at;
@@ -246,8 +245,16 @@ int decode_main() {
     auto old = [&](long long pos, int n) {
         // The reference writes chunk * heads * keys scores. Group 16 exceeds kScore at long context with 4.
         const int chunk = std::min<size_t>(4, kScore / (size_t(kHeads) * (pos + n)));
-        attend(dq, f16 ? kh : nullptr, f16 ? vh : nullptr, pos, n, score, chunk, out, kDim, kHeads, kKvHeads, scale, nullptr,
-               0, 0, false, nullptr, 0, 0, f16 ? Kvq8{} : kq, f16 ? Kvq8{} : vq);
+        if (f16) {
+            attend(dq, kh, vh, pos, n, score, chunk, out, kDim, kHeads, kKvHeads, scale, nullptr,
+                   0, 0, false, nullptr, 0, 0);
+        } else if (q4) {
+            attend(dq, nullptr, nullptr, pos, n, score, chunk, out, kDim, kHeads, kKvHeads, scale, nullptr,
+                   0, 0, false, nullptr, 0, 0, {}, {}, nullptr, 0u, nullptr, KQ4, VQ4);
+        } else {
+            attend(dq, nullptr, nullptr, pos, n, score, chunk, out, kDim, kHeads, kKvHeads, scale, nullptr,
+                   0, 0, false, nullptr, 0, 0, kq, vq);
+        }
     };
     // a quarter of Qwen35's scratch holds the splits of 1,024 keys but not those of 256 for the cases from 120,000
     // rows on: they take the wider splits (split_keys(), as a --max-context of 262,144 does)
@@ -257,10 +264,12 @@ int decode_main() {
         while (room < pos + n) room *= 2;
         if (on_card) cudaMemcpy(at, &pos, sizeof pos, cudaMemcpyHostToDevice);
         const long long* a = on_card ? at : nullptr;
-        return f16 ? fdec_f16(dq, kh, vh, pos, n, a, std::min(room, kRows), out, kDim, kHeads, kKvHeads, scale, score,
-                              floats, nullptr)
-                   : fdec_q8(dq, kq, vq, pos, n, a, std::min(room, kRows), out, kDim, kHeads, kKvHeads, scale, score,
-                             floats, nullptr);
+        if (f16) return fdec_f16(dq, kh, vh, pos, n, a, std::min(room, kRows), out, kDim, kHeads, kKvHeads, scale, score,
+                                 floats, nullptr);
+        if (q4) return fdec_q4(dq, KQ4, VQ4, pos, n, a, std::min(room, kRows), out, kDim, kHeads, kKvHeads, scale, score,
+                               floats, nullptr);
+        return fdec_q8(dq, kq, vq, pos, n, a, std::min(room, kRows), out, kDim, kHeads, kKvHeads, scale, score,
+                       floats, nullptr);
     };
     auto time = [&](auto&& run) {
         run();
@@ -277,16 +286,18 @@ int decode_main() {
     const Case cases[] = {{0, 1}, {5, 3}, {1022, 2}, {1023, 4}, {1024, 1}, {2047, 5}, {30000, 2},
                           {120000, 3}, {140000, 1}, {140000, 3}, {170000, 4}, {170000, 6}, {170000, 9}};
     for (const size_t scratch : {kScore, kScore / 4})
-    for (const bool half_cache : {false, true})
+    for (const int mode : {0, 1, 2})
     for (const Case& c : cases) {
-        f16 = half_cache;
+        f16 = mode == 1;
+        q4 = mode == 2;
         floats = scratch;
         const size_t n_cells = size_t(c.n) * kHeads * kDim;
         old(c.pos, c.n);
         const std::vector<float> ref = download(out, n_cells);
         cudaMemset(out, 0, cells * sizeof(float));
         if (!dec(c.pos, c.n, false)) {
-            std::printf("FAIL %s pos %6lld rows %d: refused\n", f16 ? "f16" : "q8 ", c.pos, c.n);
+            const char* mname = q4 ? "q4" : (f16 ? "f16" : "q8 ");
+            std::printf("FAIL %s pos %6lld rows %d: refused\n", mname, c.pos, c.n);
             ++bad;
             continue;
         }
@@ -316,8 +327,10 @@ int decode_main() {
         }
         for (int t : {0, c.n - 1})
             for (int h = 0; h < kHeads; h += c.pos > 50000 ? 5 : 1) {
+                const Cache& rkc = q4 ? K4 : *KC;
+                const Cache& rvk = q4 ? V4 : *VC;
                 const std::vector<double> o =
-                    exact(*KC, *VC, q.data() + (size_t(t) * kHeads + h) * kDim, h / (kHeads / kKvHeads), c.pos + t + 1, scale);
+                    exact(rkc, rvk, q.data() + (size_t(t) * kHeads + h) * kDim, h / (kHeads / kKvHeads), c.pos + t + 1, scale);
                 for (int i = 0; i < kDim; ++i) {
                     const size_t a = (size_t(t) * kHeads + h) * kDim + i;
                     most_fd = std::max(most_fd, (float) std::fabs(fd[a] - o[i]));
@@ -327,8 +340,9 @@ int decode_main() {
         const float ms_old = time([&] { old(c.pos, c.n); }), ms_dec = time([&] { dec(c.pos, c.n, false); });
         const bool ok = same && most <= 1e-2f && most_fd <= 1e-2f;
         bad += !ok;
+        const char* mname = q4 ? "q4" : (f16 ? "f16" : "q8 ");
         std::printf("%s %s %s pos %6lld rows %d: %.2e from attend() (results up to %.2f); against doubles: fdec %.2e, "
-                    "attend %.2e; %s; %.3f ms against %.3f\n", ok ? "ok  " : "FAIL", f16 ? "f16" : "q8 ",
+                    "attend %.2e; %s; %.3f ms against %.3f\n", ok ? "ok  " : "FAIL", mname,
                     floats == kScore ? "scratch 1/1" : "scratch 1/4", c.pos, c.n, most, big, most_fd, most_ref,
                     same ? "same bits alone and on the card" : "BITS DIFFER", ms_dec, ms_old);
     }

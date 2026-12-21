@@ -157,6 +157,22 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
     set_tests_properties(prefill_q8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
 
+  # Poly fattn decode kernel test: tests fdec_q8/fdec_f16/fdec_q4 with attend() reference.
+  # Not gated on STRATA_BUILD_TESTS: build on demand with --target poly_fattn_test.
+  # Uses the same STRATA_POLY_OWN path as the non-MMQ strata_poly_mmq library, so fattn.cu compiles without llama.cpp headers.
+  if(STRATA_BUILD_POLY AND TARGET strata_kernels AND TARGET ${_strata_gpu_blas_target} AND STRATA_ENABLE_CUDA)
+    add_executable(poly_fattn_test src/poly/fattn_test.cu src/poly/fattn.cu src/poly/kernels.cu)
+    target_include_directories(poly_fattn_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_compile_definitions(poly_fattn_test PRIVATE STRATA_POLY_OWN=1)
+    set_source_files_properties(src/poly/fattn.cu PROPERTIES COMPILE_OPTIONS --use_fast_math)
+    find_package(Threads REQUIRED)
+    target_link_libraries(poly_fattn_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
+    add_test(NAME poly_fattn_test COMMAND poly_fattn_test)
+    set_tests_properties(poly_fattn_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endif()
+
   target_include_directories(strata-poly PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-poly PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
                                            ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target}
@@ -209,6 +225,25 @@ if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
   target_link_libraries(poly_qwen4_lm_head_sm120_test PRIVATE strata_kernels ${_strata_gpu_blas_target} Threads::Threads CUDA::cudart)
   add_test(NAME poly_qwen4_lm_head_sm120_test COMMAND poly_qwen4_lm_head_sm120_test)
   set_tests_properties(poly_qwen4_lm_head_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
+# Host-only unit tests (no GPU): the Windows WDDM runtime margin policy and periodic-kick wait helper (P0.1),
+# and the cold-expert swap-churn warmup guard in Guesses::end (P0.7).
+if(STRATA_BUILD_POLY AND STRATA_BUILD_TESTS)
+  add_executable(poly_wddm_runtime_floor_test src/poly/wddm_runtime_floor_test.cpp)
+  target_include_directories(poly_wddm_runtime_floor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_wddm_runtime_floor_test PRIVATE Threads::Threads)
+  add_test(NAME poly_wddm_runtime_floor_test COMMAND poly_wddm_runtime_floor_test)
+
+  if(TARGET strata_spec)
+    add_executable(poly_guesses_test src/poly/guesses_test.cpp)
+    target_include_directories(poly_guesses_test PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    target_link_libraries(poly_guesses_test PRIVATE strata_spec)
+    add_test(NAME poly_guesses_test COMMAND poly_guesses_test)
+  endif()
 endif()
 
 message(STATUS "strata_poly(): done")

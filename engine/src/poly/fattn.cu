@@ -342,8 +342,8 @@ fdec_kernel(const float* __restrict__ q, const void* __restrict__ kc, const uint
     constexpr int E = F16 ? 2 : 1;                         // bytes a value
     constexpr uint32_t kZero = F16 ? 0u : 0x80808080u;     // a zero (a q8 code's once flipped)
     const size_t width = rs, swidth = rs / 32;             // a row's values in the cache (Kvq8::rs)
-    const char* kg = (const char*) kc + (size_t) grp * kD * E;
-    const char* vg = (const char*) vc + ((size_t) grp * kD + 64 * w + 8 * g8) * E;
+    const char* kg = Q4 ? (const char*) kc + (size_t) grp * (kD / 2) : (const char*) kc + (size_t) grp * kD * E;
+    const char* vg = Q4 ? (const char*) vc + (size_t) grp * (kD / 2) + 32 * w + 16 * (g8 >> 2) + 8 * (g8 & 1) : (const char*) vc + ((size_t) grp * kD + 64 * w + 8 * g8) * E;
     const uint16_t* ksg = F16 ? nullptr : ks + (size_t) grp * (kD / 32);
     const uint16_t* vsg = F16 ? nullptr : vs + (size_t) grp * (kD / 32) + (64 * w + 8 * g8) / 32;
     float m[MT][2], l[MT][2], o[MT][8][4];

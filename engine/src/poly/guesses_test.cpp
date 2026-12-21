@@ -190,6 +190,60 @@ int main() {
         check(fast_rate >= fast_full * 0.99 && fast_rate > 205.0,
               "D-cut matches or beats full-block on fast full-VRAM GPU", fast_rate / fast_full);
     }
+
+    // P0.7: cold-expert swap churn.  A round where experts were swapped into VRAM (warmup = true) is discarded
+    // like a recorded round: returns no time, feeds no gate sample, restores the previous ask measurement.
+    {
+        const DraftPolicy pol{4};
+        // Case 1: recorded = true discards the round.
+        Guesses rec;
+        rec.begin(true, pol);
+        rec.takes(0, 0.9, 5.0);
+        const double r_rec = rec.end(2, 2, 10.0, true);
+        check(r_rec == 0.0, "recorded round returns no time", r_rec);
+        check(rec.gate.seen[0] == 0 && rec.gate.seen[1] == 0, "recorded round does not feed the gate",
+              rec.gate.seen[1]);
+        check(!rec.has_ask_ms(), "recorded round restores the absent ask measurement", rec.has_ask_ms() ? 1.0 : 0.0);
+
+        // Case 2a: warmup = true (no recorded launch) is discarded the same way.
+        Guesses warm;
+        warm.begin(true, pol);
+        warm.takes(0, 0.9, 5.0);
+        const double r_warm = warm.end(2, 2, 10.0, false, false, true);
+        check(r_warm == 0.0, "warmup round returns no time", r_warm);
+        check(warm.gate.seen[0] == 0 && warm.gate.seen[1] == 0, "warmup round does not feed the gate",
+              warm.gate.seen[1]);
+        check(!warm.has_ask_ms(), "warmup round restores the absent ask measurement", warm.has_ask_ms() ? 1.0 : 0.0);
+
+        // Case 2b: warmup = true after a measured round restores that ask measurement instead of updating it:
+        // let the ask measurement go stale (more than kFresh rounds), then a warmup round must leave it stale.
+        Guesses stale;
+        stale.begin(true, pol);
+        stale.takes(0, 0.9, 5.0);
+        stale.end(2, 2, 10.0, false);
+        for (int i = 0; i < Guesses::kFresh + 1; ++i) {
+            stale.begin(true, pol);
+            stale.end(1, 1, 5.0, false);
+        }
+        check(!stale.has_ask_ms(), "primed ask measurement goes stale", stale.has_ask_ms() ? 1.0 : 0.0);
+        const int seen0 = stale.gate.seen[0];
+        stale.begin(true, pol);
+        stale.takes(0, 0.9, 50.0);
+        const double r_stale = stale.end(2, 2, 10.0, false, false, true);
+        check(r_stale == 0.0, "warmup round on a stale ask returns no time", r_stale);
+        check(stale.gate.seen[0] == seen0, "warmup round on a stale ask does not feed the gate",
+              stale.gate.seen[0]);
+        check(!stale.has_ask_ms(), "warmup round restores the stale ask measurement", stale.has_ask_ms() ? 1.0 : 0.0);
+
+        // Case 3: warmup = false (default) records the round as before.
+        Guesses norm;
+        norm.begin(true, pol);
+        norm.takes(0, 0.9, 5.0);
+        const double r_norm = norm.end(2, 2, 10.0, false);
+        check(r_norm > 0.0, "normal round returns its time", r_norm);
+        check(norm.gate.seen[1] == 1, "normal round feeds the gate", norm.gate.seen[1]);
+        check(norm.has_ask_ms(), "normal round keeps its ask measurement", norm.has_ask_ms() ? 1.0 : 0.0);
+    }
     std::printf("guesses_test: %d checks passed\n", checks);
     return 0;
 }
